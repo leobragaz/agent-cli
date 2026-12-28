@@ -22,14 +22,60 @@ git clone https://github.com/leobragaz/agent-cli.git ~/Repositories/agent-cli
 cd ~/Repositories/agent-cli
 ./install.sh            # atomic 0755 copy of bin/* -> ~/.local/bin/
 # or: ./install.sh --link   # symlink ~/.local/bin/<tool> -> ~/Repositories/agent-cli/bin/<tool>
+# optional: also install the portable wiki agent skill into your agent's skills directory
+./install.sh --skills-dir ~/.agents/skills
 ```
 
-Ensure `~/.local/bin` is on your `PATH`, store credentials in macOS Keychain, and verify connectivity:
+Ensure `~/.local/bin` is on your `PATH`, then configure your Notion integration token and verify connectivity:
 
 ```bash
+# macOS Keychain:
 security add-generic-password -U -a "$USER" -s "NOTION_TOKEN" -w
-~/.local/bin/notion-cli auth-check
+# Or cross-platform env file (Linux / macOS without Keychain):
+mkdir -p ~/.config/notion-cli && chmod 700 ~/.config/notion-cli
+printf 'NOTION_TOKEN=replace_with_token\n' > ~/.config/notion-cli/env
+chmod 600 ~/.config/notion-cli/env
+
+notion-cli auth-check
 ```
+
+## Portable Wiki Quick Start
+
+`notion-cli wiki` manages a federated set of Notion wikis backed by one registry page (`Wiki Home ▸ Index`) and local configuration in `~/.config/notion-cli/wiki.json`.
+
+```bash
+# 1a. Connect to an existing Wiki Home ▸ Index registry page:
+notion-cli wiki use <registry-page-id-or-url>
+
+# 1b. Or bootstrap a brand-new Wiki Home under any shared parent page:
+notion-cli wiki init-home <parent-page-id-or-url>
+
+# 2. Create a new wiki (creates Landing, Index, Log, Schema, then registers it):
+notion-cli wiki init "Atlas" --type "Product" --scope "Core platform docs"
+
+# 3. List, orient, and verify wikis:
+notion-cli wiki list
+notion-cli wiki orient "Atlas"
+notion-cli wiki check
+
+# 4. Append a dated Log entry (file line 1: `## YYYY-MM-DD — Short title`):
+printf '## 2026-12-28 — Initial setup\n- Verified CLI workflow.\n' > entry.md
+notion-cli wiki log "Atlas" --file entry.md
+
+# 5. Audit budgets and run deterministic maintenance:
+notion-cli wiki health --all
+notion-cli wiki tidy --all --dry-run
+notion-cli wiki tidy --all
+# If any wiki fails tidy, inspect the 4-part error message and resume with:
+notion-cli wiki tidy --failed
+```
+
+Optional config keys in `~/.config/notion-cli/wiki.json`:
+- `registry`: registry Index page ID (overridden by `NOTION_WIKI_REGISTRY`)
+- `extra`: private wikis kept outside the shared registry (`[{"name", "index", "log", "schema"}]`)
+- `approvers`: list of Notion user IDs (`notion-cli users`) permitted to approve level 3 proposals on the `Maintenance` page
+
+See [docs/notion-cli.md](docs/notion-cli.md) for the full command reference and `skills/wiki/SKILL.md` for the portable agent skill.
 
 ## Testing & Adding New Tools
 

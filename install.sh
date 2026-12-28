@@ -5,24 +5,27 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 DEST="${HOME}/.local/bin"
+SKILLS_DIR=""
 MODE="copy"
 CHECK_ONLY=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --dest) DEST="$2"; shift ;;
+    --skills-dir) SKILLS_DIR="$2"; shift ;;
     --link) MODE="link" ;;
     --copy) MODE="copy" ;;
     --check) CHECK_ONLY=1 ;;
     -h|--help)
       cat <<'EOF'
-Usage: ./install.sh [--dest DIR] [--copy|--link] [--check]
+Usage: ./install.sh [--dest DIR] [--skills-dir DIR] [--copy|--link] [--check]
 
 Options:
-  --dest DIR   Install destination (default: ~/.local/bin)
-  --copy       Atomic file copy with mode 0755 (default)
-  --link       Symlink ~/.local/bin/<tool> -> <repo>/bin/<tool>
-  --check      Validate syntax and --help of all bin/* tools without installing
+  --dest DIR        Install destination for CLIs (default: ~/.local/bin)
+  --skills-dir DIR  Also install bundled skills (skills/wiki) into DIR
+  --copy            Atomic file copy with mode 0755 (default)
+  --link            Symlink ~/.local/bin/<tool> -> <repo>/bin/<tool>
+  --check           Validate syntax and --help of all bin/* tools without installing
 EOF
       exit 0
       ;;
@@ -32,14 +35,16 @@ EOF
 done
 
 shopt -s nullglob
-TOOLS=("$ROOT"/bin/*)
+TOOLS=()
+for cand in "$ROOT"/bin/*; do
+  [ -f "$cand" ] && TOOLS+=("$cand")
+done
 if [ "${#TOOLS[@]}" -eq 0 ]; then
   echo "No tools found in $ROOT/bin" >&2
   exit 1
 fi
 
 for src in "${TOOLS[@]}"; do
-  [ -f "$src" ] || continue
   first_line="$(head -n 1 "$src")"
   case "$first_line" in
     *python3*|*python*)
@@ -59,7 +64,6 @@ fi
 
 mkdir -p "$DEST"
 for src in "${TOOLS[@]}"; do
-  [ -f "$src" ] || continue
   name="$(basename "$src")"
   target="$DEST/$name"
   if [ "$MODE" = "link" ]; then
@@ -74,3 +78,16 @@ for src in "${TOOLS[@]}"; do
   "$target" --help >/dev/null
   echo "Installed $name -> $target ($MODE)"
 done
+
+if [ -n "$SKILLS_DIR" ]; then
+  SKILL_SRC="$ROOT/skills/wiki"
+  if [ ! -f "$SKILL_SRC/SKILL.md" ]; then
+    echo "Skill source not found: $SKILL_SRC/SKILL.md" >&2
+    exit 1
+  fi
+  mkdir -p "$SKILLS_DIR"
+  SKILL_TARGET="$SKILLS_DIR/wiki"
+  rm -rf "$SKILL_TARGET"
+  cp -R "$SKILL_SRC" "$SKILL_TARGET"
+  echo "Installed skill wiki -> $SKILL_TARGET"
+fi

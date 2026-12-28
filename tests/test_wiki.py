@@ -1599,6 +1599,63 @@ class TestStep2HealthTidyAndMaintenance(unittest.TestCase):
         self.assertTrue(st_h.get("last_full_check"))
 
 
+class TestStep3WikiSkillAndInstaller(unittest.TestCase):
+    def setUp(self):
+        self.repo_root = Path(__file__).resolve().parents[1]
+        self.skill_dir = self.repo_root / "skills" / "wiki"
+
+    def test_skill_files_size_limits_description_and_hygiene(self):
+        limits = {
+            self.skill_dir / "SKILL.md": 6000,
+            self.skill_dir / "references" / "ingest.md": 5000,
+            self.skill_dir / "references" / "create.md": 5000,
+            self.skill_dir / "references" / "maintain.md": 5000,
+        }
+        hex32_re = re.compile(r"\b[0-9a-fA-F]{32}\b|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
+        for path, cap in limits.items():
+            self.assertTrue(path.is_file(), f"Missing skill file: {path}")
+            text = path.read_text(encoding="utf-8")
+            self.assertLessEqual(len(text), cap, f"{path.name} is {len(text)} chars (limit {cap})")
+            self.assertNotIn("/Users/", text, f"Absolute macOS user path forbidden in {path}")
+            self.assertIsNone(hex32_re.search(text), f"32-hex page ID forbidden in {path}")
+
+        skill_md = (self.skill_dir / "SKILL.md").read_text(encoding="utf-8")
+        m_desc = re.search(r"^description:\s*(.+)$", skill_md, re.MULTILINE)
+        self.assertIsNotNone(m_desc)
+        desc = m_desc.group(1).strip()
+        self.assertEqual(desc, "Use to read, update or create a Notion wiki.")
+        self.assertLessEqual(len(desc), 60)
+
+    def test_install_sh_skills_dir_option_and_default_behavior(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            bin_dest = Path(td) / "bin"
+            skills_dest = Path(td) / "skills"
+
+            # Without --skills-dir: installs only bin/*, does not create skills_dest
+            res1 = subprocess.run(
+                [str(self.repo_root / "install.sh"), "--dest", str(bin_dest)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertTrue((bin_dest / "notion-cli").is_file())
+            self.assertFalse(skills_dest.exists())
+            self.assertIn("Installed notion-cli", res1.stdout)
+
+            # With --skills-dir: installs bin/* and copies skills/wiki
+            res2 = subprocess.run(
+                [str(self.repo_root / "install.sh"), "--dest", str(bin_dest), "--skills-dir", str(skills_dest)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertTrue((skills_dest / "wiki" / "SKILL.md").is_file())
+            self.assertTrue((skills_dest / "wiki" / "references" / "ingest.md").is_file())
+            self.assertTrue((skills_dest / "wiki" / "references" / "create.md").is_file())
+            self.assertTrue((skills_dest / "wiki" / "references" / "maintain.md").is_file())
+            self.assertIn("Installed skill wiki", res2.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
