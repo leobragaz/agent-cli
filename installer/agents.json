@@ -1,0 +1,45 @@
+{
+  "agents": [
+    {
+      "id": "claude",
+      "label": "Claude Code",
+      "detect": "~/.claude",
+      "skills_dir": "~/.claude/skills",
+      "instructions_file": "~/.claude/CLAUDE.md"
+    },
+    {
+      "id": "agy",
+      "label": "Antigravity (agy)",
+      "detect": "~/.gemini/config",
+      "skills_dir": "~/.gemini/config/skills",
+      "instructions_file": "~/.gemini/config/rules/agent-cli.md"
+    },
+    {
+      "id": "hermes",
+      "label": "Hermes (default)",
+      "detect": "~/.hermes",
+      "skills_dir": "~/.hermes/skills",
+      "instructions_file": "~/.hermes/SOUL.md",
+      "profiles_dir": "~/.hermes/profiles",
+      "profile_id_prefix": "hermes:",
+      "profile_skills_subpath": "skills",
+      "profile_instructions_subpath": "SOUL.md",
+      "profile_ignore": [
+        ".deleted",
+        ".DS_Store"
+      ]
+    },
+    {
+      "id": "codex",
+      "label": "Codex CLI",
+      "detect": "~/.codex",
+      "skills_dir": "~/.codex/skills",
+      "instructions_file": "~/.codex/AGENTS.md"
+    }
+  ],
+  "custom": {
+    "prefix": "custom:",
+    "skills_subpath": "skills",
+    "instructions_subpath": "AGENTS.md"
+  }
+}
