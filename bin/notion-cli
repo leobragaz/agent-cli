@@ -19,10 +19,13 @@ Security & reliability guarantees:
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import getpass
+import hashlib
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -47,11 +50,33 @@ HEX32_RE = re.compile(
 
 TOKEN_ENV_KEYS = ("NOTION_TOKEN", "NOTION_API_TOKEN", "NOTION_READONLY_TOKEN")
 FALLBACK_ENV_FILES = (
+    "~/.config/notion-cli/env",
     "~/.hermes/profiles/builder/.env",
     "~/.hermes/.env",
 )
 
 _USERS_CACHE: list[dict] | None = None
+
+
+class NotionAPIError(Exception):
+    """Structured error raised when api_request(..., raise_on_error=True) fails."""
+
+    def __init__(
+        self,
+        status: int | None,
+        method: str,
+        path: str,
+        message: str,
+        *,
+        is_network: bool = False,
+    ) -> None:
+        self.status = status
+        self.method = method
+        self.path = path
+        self.message = message
+        self.is_network = is_network
+        label = f"Network error on {method} {path}: {message}" if is_network else f"Notion API error ({status}) on {method} {path}: {message}"
+        super().__init__(label)
 
 
 def normalize_id(raw: str) -> str:
@@ -157,6 +182,7 @@ def api_request(
     *,
     version: str = NOTION_VERSION,
     retries: int = 3,
+    raise_on_error: bool = False,
 ) -> dict:
     token = get_token()
     url = f"{API_BASE}{path}"
@@ -185,12 +211,16 @@ def api_request(
                 msg = json.loads(err_body).get("message", err_body)
             except json.JSONDecodeError:
                 msg = err_body
+            if raise_on_error:
+                raise NotionAPIError(e.code, method, path, str(msg))
             print(f"Notion API error ({e.code}) on {method} {path}: {msg}", file=sys.stderr)
             sys.exit(1)
         except urllib.error.URLError as e:
             if attempt <= retries:
                 time.sleep(1.5 * attempt)
                 continue
+            if raise_on_error:
+                raise NotionAPIError(None, method, path, str(e.reason), is_network=True)
             print(f"Network error on {method} {path}: {e.reason}", file=sys.stderr)
             sys.exit(1)
 
@@ -615,16 +645,28 @@ def coerce_prop_input(prop_name: str, val, prop_meta: dict) -> dict:
     sys.exit(1)
 
 
-def fetch_children(block_id: str) -> list[dict]:
+def fetch_children_page(
+    block_id: str,
+    *,
+    page_size: int = 100,
+    start_cursor: str | None = None,
+    raise_on_error: bool = False,
+) -> tuple[list[dict], bool, str | None]:
+    qs = f"?page_size={min(max(page_size, 1), 100)}" + (f"&start_cursor={start_cursor}" if start_cursor else "")
+    res = api_request("GET", f"/blocks/{block_id}/children{qs}", raise_on_error=raise_on_error)
+    return res.get("results", []), bool(res.get("has_more")), res.get("next_cursor")
+
+
+def fetch_children(block_id: str, *, raise_on_error: bool = False) -> list[dict]:
     items: list[dict] = []
     cursor = None
     while True:
-        qs = "?page_size=100" + (f"&start_cursor={cursor}" if cursor else "")
-        res = api_request("GET", f"/blocks/{block_id}/children{qs}")
-        items.extend(res.get("results", []))
-        if not res.get("has_more"):
+        batch, has_more, cursor = fetch_children_page(
+            block_id, page_size=100, start_cursor=cursor, raise_on_error=raise_on_error
+        )
+        items.extend(batch)
+        if not has_more:
             break
-        cursor = res.get("next_cursor")
     return items
 
 
@@ -947,11 +989,69 @@ def cmd_search(args):
         print(f"[{kind}] {item.get('id')} | {title}")
 
 
+HEADING_LEVELS = {"heading_1": 1, "heading_2": 2, "heading_3": 3}
+
+
+def _block_plain_text(blk: dict) -> str:
+    btype = blk.get("type", "")
+    data = blk.get(btype)
+    if not isinstance(data, dict):
+        return ""
+    return "".join(s.get("plain_text", "") for s in data.get("rich_text", []))
+
+
+def _norm_heading(text: str) -> str:
+    return re.sub(r"^#+\s*", "", (text or "").strip()).strip().casefold()
+
+
+def slice_section_blocks(blocks: list[dict], section_heading: str) -> tuple[list[dict], bool]:
+    """Return blocks belonging to the first heading matching section_heading."""
+    want = _norm_heading(section_heading)
+    start_idx = None
+    start_level = None
+    for i, blk in enumerate(blocks):
+        btype = blk.get("type", "")
+        if btype in HEADING_LEVELS and _norm_heading(_block_plain_text(blk)) == want:
+            start_idx = i
+            start_level = HEADING_LEVELS[btype]
+            break
+    if start_idx is None:
+        return [], False
+    end_idx = len(blocks)
+    for j in range(start_idx + 1, len(blocks)):
+        btype = blocks[j].get("type", "")
+        if btype in HEADING_LEVELS and HEADING_LEVELS[btype] <= start_level:
+            end_idx = j
+            break
+    return blocks[start_idx:end_idx], True
+
+
 def cmd_read(args):
     pid = normalize_id(args.page_id)
     page = api_request("GET", f"/pages/{pid}")
     blocks = fetch_children(pid)
+    section_notice = None
+    if getattr(args, "section", None):
+        sliced, found = slice_section_blocks(blocks, args.section)
+        if not found:
+            print(f"Error: section '{args.section}' not found on page {pid}.", file=sys.stderr)
+            sys.exit(1)
+        if len(sliced) < len(blocks):
+            section_notice = f"[showing section \"{args.section}\" only ({len(sliced)} of {len(blocks)} blocks); run `notion-cli read {pid}` for the full page]"
+        blocks = sliced
+
     rendered = render_blocks(blocks, show_ids=args.ids, max_depth=args.depth)
+    md_text = "\n".join(rendered)
+    trunc_notice = None
+    max_chars = getattr(args, "max_chars", None)
+    if max_chars is not None and max_chars > 0 and len(md_text) > max_chars:
+        total_len = len(md_text)
+        cut = md_text.rfind("\n", 0, max_chars)
+        if cut < max_chars // 2:
+            cut = max_chars
+        md_text = md_text[:cut].rstrip()
+        trunc_notice = f"[truncated: showed {len(md_text)} of {total_len} chars; run `notion-cli read {pid}` for the full page]"
+
     if args.json:
         out = {
             "id": page.get("id"),
@@ -962,16 +1062,27 @@ def cmd_read(args):
             "last_edited_time": page.get("last_edited_time"),
             "parent": page.get("parent"),
             "props": simplify_props(page.get("properties", {})),
-            "markdown": "\n".join(rendered),
+            "markdown": md_text,
         }
+        if section_notice:
+            out["section"] = args.section
+            out["truncated"] = True
+            out["notice"] = section_notice
+        if trunc_notice:
+            out["truncated"] = True
+            out["truncation_notice"] = trunc_notice
         print(json.dumps(out, indent=2, ensure_ascii=False))
         return
     print(f"# {extract_title(page)}")
     if args.ids:
         print(f"<!-- page_id: {page.get('id')} | last_edited: {page.get('last_edited_time')} -->")
     print()
-    for line in rendered:
-        print(line)
+    if md_text:
+        print(md_text)
+    if section_notice:
+        print(f"\n{section_notice}")
+    if trunc_notice:
+        print(f"\n{trunc_notice}")
 
 
 def cmd_page_info(args):
@@ -1374,6 +1485,1796 @@ def cmd_comments(args):
         print(f"[{c['created_time']}] ({c['id']}) {c['text']}")
 
 
+# ---------------------------------------------------------------------------
+# Wiki federation commands (Step 1)
+# ---------------------------------------------------------------------------
+
+DEFAULT_WIKI_RULES: dict[str, str] = {
+    "wiki-rules": "1",
+    "index": "page",
+    "log": "page",
+    "log_order": "newest-first",
+    "log_group": "none",
+    "log_entry": "heading_2",
+    "log_day": "per-session",
+    "maintenance": "auto",
+    "last_tidy": "",
+    "tidy_failed": "",
+    "tidy_lock": "",
+}
+
+DEFAULT_WIKI_BUDGETS: dict[str, int] = {
+    "budget_log": 30000,
+    "budget_log_target": 20000,
+    "budget_index": 12000,
+    "budget_index_line": 200,
+    "budget_sessions": 10,
+    "budget_page": 15000,
+    "budget_current_days": 60,
+}
+
+LOG_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?:\b|[^0-9])")
+MONTH_HEADING_RE = re.compile(r"^(\d{4})-(\d{2})$")
+LAST_UPDATED_RE = re.compile(r"(last updated\s*[:\s]\s*)(\d{4}-\d{2}-\d{2})", re.IGNORECASE)
+NOTION_LINK_RE = re.compile(r"notion://(?:db/)?([0-9a-fA-F-]{32,36})")
+
+GENERIC_HOME_SCHEMA_MD = """# Schema
+
+The shared conventions for every wiki in this space. Each wiki may keep a short "Local conventions" section on its own Schema or landing page.
+
+## Page template
+
+```text
+# Page Title
+
+*Type: [Concept | Component | Agent | Decision | Runbook | Session]*
+*Maintainer: [Name | Shared]*
+*Last updated: YYYY-MM-DD*
+*Status: [Current | Stale | Deprecated]*
+
+## Sources
+- Links to raw docs, tickets, or related pages
+
+## Body
+Content.
+
+## See also
+Cross-references.
+```
+
+## Rules
+
+- Status values are Current, Stale, or Deprecated.
+- Decisions are numbered and append-only. Link superseded decisions to their replacement.
+- Keep one Index line per page, 200 characters or less.
+"""
+
+
+def wiki_config_path() -> Path:
+    return Path.home() / ".config" / "notion-cli" / "wiki.json"
+
+
+def tidy_state_path() -> Path:
+    return Path.home() / ".config" / "notion-cli" / "tidy-state.json"
+
+
+def load_wiki_config() -> dict:
+    cfg = {"registry": "", "extra": [], "approvers": []}
+    p = wiki_config_path()
+    if p.is_file():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                cfg.update(data)
+        except (OSError, json.JSONDecodeError):
+            pass
+    if not isinstance(cfg.get("extra"), list):
+        cfg["extra"] = []
+    if not isinstance(cfg.get("approvers"), list):
+        cfg["approvers"] = []
+    return cfg
+
+
+def save_wiki_config(cfg: dict) -> Path:
+    p = wiki_config_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(p)
+    return p
+
+
+def load_tidy_state() -> dict:
+    state = {"failed": {}, "last_full_check": ""}
+    p = tidy_state_path()
+    if p.is_file():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                state.update(data)
+        except (OSError, json.JSONDecodeError):
+            pass
+    if not isinstance(state.get("failed"), dict):
+        state["failed"] = {}
+    return state
+
+
+def save_tidy_state(state: dict) -> Path:
+    p = tidy_state_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(p)
+    return p
+
+
+def format_failure_notice(wiki_name: str, reason: str, state_text: str) -> str:
+    clean_reason = (reason or "unknown error").strip().rstrip(".")
+    clean_state = (state_text or "The live page did not change.").strip()
+    return "\n".join(
+        [
+            f"Wiki tidy failed for: {wiki_name}.",
+            f"Reason: {clean_reason}.",
+            f"State: {clean_state}",
+            'Run it again: notion-cli wiki tidy --failed   (or reply "run it again")',
+        ]
+    )
+
+
+def parse_tidy_failed_rule(raw_val: str) -> dict:
+    """Parse tidy_failed local-rule text into structured fields."""
+    text = (raw_val or "").strip()
+    if not text:
+        return {}
+    parts = [p.strip() for p in text.split("|")]
+    info = {
+        "time": parts[0] if parts else "",
+        "reason": parts[-1] if len(parts) > 1 else text,
+        "archive_page_id": "",
+        "stage": "",
+        "state_text": "The live page did not change.",
+    }
+    reason_parts = []
+    for p in parts[1:]:
+        if p.startswith("archive="):
+            info["archive_page_id"] = hex32(p[len("archive=") :])
+        elif p.startswith("stage="):
+            info["stage"] = p[len("stage=") :].strip()
+        elif p.startswith("state="):
+            info["state_text"] = p[len("state=") :].strip()
+        else:
+            reason_parts.append(p)
+    if reason_parts:
+        info["reason"] = " | ".join(reason_parts)
+    return info
+
+
+def get_wiki_failure_record(wiki_name: str, rules: dict | None = None) -> dict | None:
+    state = load_tidy_state()
+    local_rec = state.get("failed", {}).get(wiki_name)
+    if local_rec:
+        return local_rec
+    if rules and rules.get("tidy_failed"):
+        parsed = parse_tidy_failed_rule(rules["tidy_failed"])
+        return {
+            "wiki": wiki_name,
+            "time": parsed.get("time", ""),
+            "reason": parsed.get("reason", rules["tidy_failed"]),
+            "state_text": parsed.get("state_text", "The live page did not change."),
+            "archive_page_id": parsed.get("archive_page_id", ""),
+            "stage": parsed.get("stage", ""),
+        }
+    return None
+
+
+def _parse_iso_datetime(raw: str) -> dt.datetime | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(s)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed
+    except ValueError:
+        try:
+            d = dt.date.fromisoformat(s[:10])
+            return dt.datetime(d.year, d.month, d.day, tzinfo=dt.timezone.utc)
+        except ValueError:
+            return None
+
+
+def _utc_now() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def _today_date() -> dt.date:
+    return dt.date.today()
+
+
+def get_budget(rules: dict, key: str) -> int:
+    default = DEFAULT_WIKI_BUDGETS[key]
+    raw = rules.get(key)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        val = int(str(raw).strip())
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
+def maintenance_due_reason(rules: dict, *, log_chars: int | None = None) -> str | None:
+    if rules.get("maintenance", "auto") == "off" or rules.get("log", "page") == "retired":
+        return None
+    reasons = []
+    last_tidy = rules.get("last_tidy", "").strip()
+    if last_tidy:
+        parsed = _parse_iso_datetime(last_tidy)
+        if parsed is not None:
+            age_days = (_utc_now() - parsed).total_seconds() / 86400.0
+            if age_days > 8.0:
+                reasons.append(f"last_tidy is {int(age_days)} days old (>8d)")
+    budget_log = get_budget(rules, "budget_log")
+    if log_chars is not None and log_chars > budget_log and rules.get("log", "page") == "page":
+        reasons.append(f"Log is {log_chars:,} chars (budget {budget_log:,})")
+    return "; ".join(reasons) if reasons else None
+
+
+def get_registry_id() -> str:
+    env_reg = (os.environ.get("NOTION_WIKI_REGISTRY") or "").strip()
+    if env_reg:
+        return hex32(env_reg)
+    cfg = load_wiki_config()
+    reg = (cfg.get("registry") or "").strip()
+    if reg:
+        return hex32(reg)
+    print(
+        "Error: wiki registry is not configured. Run `notion-cli wiki use <registry-page-id>` or set NOTION_WIKI_REGISTRY.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+
+def _extract_id_from_rich_text(rt_list: list) -> str:
+    for item in rt_list or []:
+        if item.get("type") == "mention":
+            mention = item.get("mention") or {}
+            if mention.get("type") == "page":
+                pid = (mention.get("page") or {}).get("id", "")
+                if pid:
+                    return hex32(pid)
+        href = item.get("href") or ((item.get("text") or {}).get("link") or {}).get("url") or ""
+        if href and ("notion.so/" in href or "notion.com/" in href or href.startswith("notion://")):
+            m = HEX32_RE.search(href)
+            if m:
+                return hex32(m.group(1))
+    rendered = rich_text_to_str(rt_list or [])
+    m_n = NOTION_LINK_RE.search(rendered)
+    if m_n:
+        return hex32(m_n.group(1))
+    m_h = HEX32_RE.search(rendered)
+    if m_h:
+        return hex32(m_h.group(1))
+    return ""
+
+
+def _extract_all_page_ids_from_blocks(blocks: list[dict]) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_id: str):
+        hid = hex32(raw_id)
+        if len(hid) == 32 and hid not in seen:
+            seen.add(hid)
+            found.append(hid)
+
+    def _scan_rt(rt_list: list):
+        for item in rt_list or []:
+            if item.get("type") == "mention":
+                mention = item.get("mention") or {}
+                if mention.get("type") == "page":
+                    _add((mention.get("page") or {}).get("id", ""))
+            href = item.get("href") or ((item.get("text") or {}).get("link") or {}).get("url") or ""
+            if href and ("notion.so/" in href or "notion.com/" in href or href.startswith("notion://")):
+                if "notion://db/" in href or "notion://user/" in href:
+                    continue
+                m = HEX32_RE.search(href)
+                if m:
+                    _add(m.group(1))
+
+    for blk in blocks:
+        btype = blk.get("type", "")
+        data = blk.get(btype) or {}
+        if btype == "link_to_page" and data.get("type") == "page_id":
+            _add(data.get("page_id", ""))
+        elif btype == "table_row":
+            for cell in data.get("cells", []):
+                _scan_rt(cell)
+        elif isinstance(data, dict) and "rich_text" in data:
+            _scan_rt(data.get("rich_text", []))
+        if blk.get("children"):
+            for cid in _extract_all_page_ids_from_blocks(blk["children"]):
+                _add(cid)
+    return found
+
+
+def load_wiki_registry(*, raise_on_error: bool = False) -> tuple[list[dict], str | None, str | None]:
+    """Load wikis from the registry table + config extra list.
+
+    Returns (wikis, registry_table_id, wiki_home_id).
+    """
+    reg_id = get_registry_id()
+    reg_page = api_request("GET", f"/pages/{reg_id}", raise_on_error=raise_on_error)
+    parent = reg_page.get("parent") or {}
+    home_id = hex32(parent["page_id"]) if parent.get("type") == "page_id" and parent.get("page_id") else None
+
+    blocks = fetch_children(reg_id, raise_on_error=raise_on_error)
+    table_id = None
+    wikis: list[dict] = []
+
+    for blk in blocks:
+        if blk.get("type") != "table":
+            continue
+        table_id = hex32(blk.get("id", ""))
+        rows = fetch_children(table_id, raise_on_error=raise_on_error)
+        if not rows:
+            continue
+        header_cells = [
+            "".join(s.get("plain_text", "") for s in c).strip().lower()
+            for c in (rows[0].get("table_row") or {}).get("cells", [])
+        ]
+        col_map = {name: idx for idx, name in enumerate(header_cells)}
+        idx_name = col_map.get("wiki", col_map.get("name", 0))
+        idx_type = col_map.get("type", 1)
+        idx_scope = col_map.get("scope", 2)
+        idx_maint = col_map.get("maintainer", 3)
+        idx_status = col_map.get("status", 4)
+        idx_index = col_map.get("index", 5)
+        idx_log = col_map.get("log", 6)
+
+        for r in rows[1:]:
+            if r.get("type") != "table_row":
+                continue
+            cells = (r.get("table_row") or {}).get("cells", [])
+
+            def _cell_text(ci: int) -> str:
+                if ci < 0 or ci >= len(cells):
+                    return ""
+                return "".join(s.get("plain_text", "") for s in cells[ci]).strip()
+
+            name = _cell_text(idx_name)
+            if not name:
+                continue
+            index_id = _extract_id_from_rich_text(cells[idx_index]) if idx_index < len(cells) else ""
+            log_id = _extract_id_from_rich_text(cells[idx_log]) if idx_log < len(cells) else ""
+            landing_from_name = _extract_id_from_rich_text(cells[idx_name]) if idx_name < len(cells) else ""
+            wikis.append(
+                {
+                    "name": name,
+                    "type": _cell_text(idx_type),
+                    "scope": _cell_text(idx_scope),
+                    "maintainer": _cell_text(idx_maint),
+                    "status": _cell_text(idx_status) or "Current",
+                    "index_id": index_id,
+                    "log_id": log_id,
+                    "schema_id": "",
+                    "landing_id": landing_from_name or (index_id if index_id and index_id == log_id else ""),
+                    "source": "registry",
+                    "row_id": hex32(r.get("id", "")),
+                }
+            )
+        break
+
+    cfg = load_wiki_config()
+    for item in cfg.get("extra", []):
+        if not isinstance(item, dict) or not item.get("name"):
+            continue
+        idx_id = hex32(item.get("index", "")) if item.get("index") else ""
+        lg_id = hex32(item.get("log", "")) if item.get("log") else ""
+        sch_id = hex32(item.get("schema", "")) if item.get("schema") else ""
+        land_id = hex32(item.get("landing", "")) if item.get("landing") else (idx_id if idx_id and idx_id == lg_id else "")
+        wikis.append(
+            {
+                "name": str(item["name"]).strip(),
+                "type": str(item.get("type", "Extra")).strip(),
+                "scope": str(item.get("scope", "Private extra wiki")).strip(),
+                "maintainer": str(item.get("maintainer", "")).strip(),
+                "status": str(item.get("status", "Current")).strip(),
+                "index_id": idx_id,
+                "log_id": lg_id,
+                "schema_id": sch_id,
+                "landing_id": land_id,
+                "source": "extra",
+                "row_id": "",
+            }
+        )
+    return wikis, table_id, home_id
+
+
+def resolve_wiki(wikis: list[dict], query: str) -> dict:
+    q = (query or "").strip()
+    exact = [w for w in wikis if w["name"] == q]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        print(f"Ambiguous wiki name '{query}'. Candidates:", file=sys.stderr)
+        for c in exact:
+            print(f"  - {c['name']} ({c['type']})", file=sys.stderr)
+        sys.exit(3)
+
+    q_low = q.casefold()
+    ci = [w for w in wikis if w["name"].casefold() == q_low]
+    if len(ci) == 1:
+        return ci[0]
+    if len(ci) > 1:
+        print(f"Ambiguous wiki name '{query}'. Candidates:", file=sys.stderr)
+        for c in ci:
+            print(f"  - {c['name']} ({c['type']})", file=sys.stderr)
+        sys.exit(3)
+
+    def _strip_wiki_suffix(s: str) -> str:
+        low = s.casefold().strip()
+        return low[:-5].strip() if low.endswith(" wiki") else low
+
+    q_stripped = _strip_wiki_suffix(q)
+    stripped = [w for w in wikis if _strip_wiki_suffix(w["name"]) == q_stripped]
+    if len(stripped) == 1:
+        return stripped[0]
+    if len(stripped) > 1:
+        print(f"Ambiguous wiki name '{query}'. Candidates:", file=sys.stderr)
+        for c in stripped:
+            print(f"  - {c['name']} ({c['type']})", file=sys.stderr)
+        sys.exit(3)
+
+    print(f"Error: wiki '{query}' not found. Run `notion-cli wiki list` to see available wikis.", file=sys.stderr)
+    sys.exit(1)
+
+
+def parse_local_rules_from_blocks(blocks: list[dict]) -> tuple[dict[str, str], list[str], dict]:
+    """Extract Local conventions rules block and routing hints from a page's blocks."""
+    rules = dict(DEFAULT_WIKI_RULES)
+    hints: list[str] = []
+    meta = {
+        "found": False,
+        "heading_id": "",
+        "code_block_id": "",
+        "key_order": [],
+        "section_blocks": [],
+        "had_other_sections": False,
+    }
+    section, found = slice_section_blocks(blocks, "Local conventions")
+    if not found:
+        return rules, hints, meta
+
+    meta["found"] = True
+    meta["heading_id"] = hex32(section[0].get("id", ""))
+    meta["section_blocks"] = section
+    meta["had_other_sections"] = len(section) < len(blocks)
+
+    code_seen = False
+    for blk in section[1:]:
+        btype = blk.get("type", "")
+        if btype == "code" and not code_seen:
+            code_seen = True
+            meta["code_block_id"] = hex32(blk.get("id", ""))
+            code_text = _block_plain_text(blk)
+            for raw_line in code_text.splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or ":" not in line:
+                    continue
+                k, v = line.split(":", 1)
+                k = k.strip().lower()
+                v = v.strip()
+                if k:
+                    rules[k] = v
+                    if k not in meta["key_order"]:
+                        meta["key_order"].append(k)
+        else:
+            rendered = render_blocks([blk], show_ids=False, max_depth=1)
+            hints.extend(rendered)
+    return rules, hints, meta
+
+
+def serialize_local_rules(rules: dict[str, str], key_order: list[str] | None = None) -> str:
+    """Format local rules code block cleanly, keeping non-default and state keys."""
+    ordered: list[str] = ["wiki-rules"]
+    for k in key_order or []:
+        if k not in ordered:
+            ordered.append(k)
+    for k in (
+        "index",
+        "log",
+        "log_order",
+        "log_group",
+        "log_entry",
+        "log_day",
+        "maintenance",
+        "last_tidy",
+        "tidy_failed",
+        "tidy_lock",
+    ):
+        if k not in ordered:
+            ordered.append(k)
+    for k in sorted(rules):
+        if k not in ordered:
+            ordered.append(k)
+
+    lines = []
+    for k in ordered:
+        v = str(rules.get(k, "")).strip()
+        if k == "wiki-rules":
+            lines.append(f"wiki-rules: {v or '1'}")
+        elif k in ("last_tidy", "tidy_failed", "tidy_lock"):
+            if v:
+                lines.append(f"{k}: {v}")
+        elif k in DEFAULT_WIKI_RULES:
+            if (key_order and k in key_order) or v != DEFAULT_WIKI_RULES[k]:
+                if v:
+                    lines.append(f"{k}: {v}")
+        elif v:
+            lines.append(f"{k}: {v}")
+    return "\n".join(lines)
+
+
+def _find_child_page_id(blocks: list[dict], title: str) -> str:
+    want = title.strip().casefold()
+    for blk in blocks:
+        if blk.get("type") == "child_page":
+            t = (blk.get("child_page") or {}).get("title", "").strip().casefold()
+            if t == want:
+                return hex32(blk.get("id", ""))
+    return ""
+
+
+def discover_local_rules(
+    wiki: dict,
+    *,
+    cached_index_blocks: list[dict] | None = None,
+    raise_on_error: bool = False,
+) -> dict:
+    """Discover and parse a wiki's Local conventions WITHOUT ever requesting its Log page."""
+    index_id = wiki.get("index_id", "")
+    log_id = wiki.get("log_id", "")
+    explicit_schema = wiki.get("schema_id", "")
+    landing_id = wiki.get("landing_id", "")
+    schema_id = explicit_schema
+    index_blocks = cached_index_blocks
+    landing_blocks = None
+
+    def _result(rules, hints, meta, rules_page_id):
+        if index_id and log_id and index_id == log_id:
+            if not meta["found"] or "index" not in meta["key_order"]:
+                rules["index"] = "inline"
+            if not meta["found"] or "log" not in meta["key_order"]:
+                rules["log"] = "inline"
+        return {
+            "rules": rules,
+            "hints": hints,
+            "meta": meta,
+            "found": meta["found"],
+            "rules_page_id": rules_page_id,
+            "schema_id": schema_id,
+            "landing_id": landing_id,
+            "index_blocks": index_blocks,
+            "landing_blocks": landing_blocks,
+        }
+
+    # 1. Explicit schema_id (from extra config)
+    if explicit_schema:
+        s_blocks = fetch_children(explicit_schema, raise_on_error=raise_on_error)
+        rules, hints, meta = parse_local_rules_from_blocks(s_blocks)
+        if not landing_id:
+            if index_id and index_id == log_id:
+                landing_id = index_id
+            elif index_id:
+                try:
+                    idx_pg = api_request("GET", f"/pages/{index_id}", raise_on_error=True)
+                    p = idx_pg.get("parent") or {}
+                    if p.get("type") == "page_id":
+                        landing_id = hex32(p["page_id"])
+                except NotionAPIError:
+                    pass
+        return _result(rules, hints, meta, explicit_schema)
+
+    # 2. Check index_id itself (handles inline wikis and landing-as-index wikis like retired-log wikis)
+    if index_id:
+        if index_blocks is None:
+            index_blocks = fetch_children(index_id, raise_on_error=raise_on_error)
+        rules, hints, meta = parse_local_rules_from_blocks(index_blocks)
+        if meta["found"]:
+            if not landing_id:
+                landing_id = index_id
+            return _result(rules, hints, meta, index_id)
+        child_schema = _find_child_page_id(index_blocks, "Schema")
+        if child_schema:
+            schema_id = child_schema
+            if not landing_id:
+                landing_id = index_id
+            s_blocks = fetch_children(schema_id, raise_on_error=raise_on_error)
+            rules, hints, meta = parse_local_rules_from_blocks(s_blocks)
+            return _result(rules, hints, meta, schema_id)
+
+    # 3. Walk up from Index to landing page, then check Schema child or landing itself
+    if not landing_id and index_id:
+        if index_id == log_id:
+            landing_id = index_id
+        else:
+            idx_pg = api_request("GET", f"/pages/{index_id}", raise_on_error=raise_on_error)
+            p = idx_pg.get("parent") or {}
+            if p.get("type") == "page_id" and p.get("page_id"):
+                landing_id = hex32(p["page_id"])
+
+    if landing_id and landing_id != index_id:
+        try:
+            landing_blocks = fetch_children(landing_id, raise_on_error=True)
+        except NotionAPIError:
+            landing_blocks = None
+        if landing_blocks is not None:
+            child_schema = _find_child_page_id(landing_blocks, "Schema")
+            if child_schema:
+                schema_id = child_schema
+                s_blocks = fetch_children(schema_id, raise_on_error=raise_on_error)
+                rules, hints, meta = parse_local_rules_from_blocks(s_blocks)
+                if meta["found"]:
+                    return _result(rules, hints, meta, schema_id)
+            l_rules, l_hints, l_meta = parse_local_rules_from_blocks(landing_blocks)
+            if l_meta["found"]:
+                return _result(l_rules, l_hints, l_meta, landing_id)
+            return _result(
+                dict(DEFAULT_WIKI_RULES),
+                [],
+                {"found": False, "heading_id": "", "code_block_id": "", "key_order": [], "section_blocks": [], "had_other_sections": False},
+                schema_id or landing_id,
+            )
+
+    return _result(
+        dict(DEFAULT_WIKI_RULES),
+        [],
+        {"found": False, "heading_id": "", "code_block_id": "", "key_order": [], "section_blocks": [], "had_other_sections": False},
+        schema_id or landing_id or index_id,
+    )
+
+
+def extract_block_date(blk: dict, log_entry_mode: str = "heading_2") -> dt.date | None:
+    btype = blk.get("type", "")
+    if btype not in ("heading_2", "heading_3", "paragraph"):
+        return None
+    raw = _block_plain_text(blk).strip()
+    cleaned = re.sub(r"^#+\s*", "", raw).strip()
+    m = LOG_DATE_RE.match(cleaned)
+    if not m:
+        return None
+    if btype == "paragraph" and log_entry_mode != "paragraph":
+        # Still detect paragraph date entries with clear separator (e.g. "2026-12-22 —" or "2026-12-22 (")
+        rest = cleaned[len(m.group(0)) :].strip()
+        if not (cleaned[10:11] in (" ", "—", "-", "(", ":") and (rest or len(cleaned) == 10)):
+            return None
+        if not re.match(r"^\d{4}-\d{2}-\d{2}(?:\s+[—–\-(]|\s*:|\s*$)", cleaned):
+            return None
+    try:
+        return dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+
+
+def extract_month_heading(blk: dict) -> str | None:
+    if blk.get("type") not in HEADING_LEVELS:
+        return None
+    cleaned = re.sub(r"^#+\s*", "", _block_plain_text(blk).strip()).strip()
+    m = MONTH_HEADING_RE.match(cleaned)
+    if not m:
+        return None
+    yr, mo = int(m.group(1)), int(m.group(2))
+    if 1 <= mo <= 12:
+        return f"{yr:04d}-{mo:02d}"
+    return None
+
+
+def _entry_heading_level(blk: dict) -> int:
+    btype = blk.get("type", "")
+    if btype in HEADING_LEVELS:
+        return HEADING_LEVELS[btype]
+    return 4
+
+
+def segment_log_blocks(blocks: list[dict], rules: dict) -> dict:
+    """Split a Log block list into header_blocks, entries, and trailing/standing blocks.
+
+    Undated sub-headings deeper than an entry's heading stay inside that entry.
+    """
+    entry_mode = rules.get("log_entry", "heading_2")
+    header_blocks: list[dict] = []
+    entries: list[dict] = []
+    standing_blocks: list[dict] = []
+    month_headings: dict[str, dict] = {}
+
+    cur_entry: dict | None = None
+    cur_month: str | None = None
+    cur_month_blk: dict | None = None
+    seen_first = False
+    in_standing = False
+
+    for blk in blocks:
+        btype = blk.get("type", "")
+        mo = extract_month_heading(blk)
+        if mo is not None:
+            seen_first = True
+            cur_entry = None
+            in_standing = False
+            cur_month = mo
+            cur_month_blk = blk
+            month_headings[mo] = blk
+            continue
+
+        edate = extract_block_date(blk, entry_mode)
+        if edate is not None:
+            seen_first = True
+            in_standing = False
+            cur_entry = {
+                "date": edate,
+                "month": f"{edate.year:04d}-{edate.month:02d}",
+                "heading_block": blk,
+                "heading_level": _entry_heading_level(blk),
+                "heading_text": re.sub(r"^#+\s*", "", _block_plain_text(blk).strip()).strip(),
+                "blocks": [blk],
+                "month_heading_block": cur_month_blk if cur_month == f"{edate.year:04d}-{edate.month:02d}" else None,
+            }
+            entries.append(cur_entry)
+            continue
+
+        if not seen_first:
+            header_blocks.append(blk)
+            continue
+
+        if in_standing:
+            standing_blocks.append(blk)
+            continue
+
+        if cur_entry is not None:
+            # Undated heading at or above the entry's heading level ends the entry
+            if btype in HEADING_LEVELS and HEADING_LEVELS[btype] <= cur_entry["heading_level"]:
+                cur_entry = None
+                in_standing = True
+                standing_blocks.append(blk)
+            else:
+                cur_entry["blocks"].append(blk)
+        else:
+            standing_blocks.append(blk)
+
+    return {
+        "header_blocks": header_blocks,
+        "entries": entries,
+        "standing_blocks": standing_blocks,
+        "month_headings": month_headings,
+    }
+
+
+def clip_index_line(line: str, limit: int = 160) -> tuple[str, bool]:
+    if len(line) <= limit:
+        return line, False
+    # Never slice inside a [label](notion://...) link
+    last_link_end = 0
+    for m in re.finditer(r"\[[^\]]*\]\(notion://[^)]+\)", line):
+        if m.end() > last_link_end:
+            last_link_end = m.end()
+    if last_link_end > limit - 3:
+        # Keep the link intact, trim trailing text
+        if last_link_end < len(line):
+            return line[:last_link_end] + " ...", True
+        return line, False
+    cut = line.rfind(" ", last_link_end, limit - 3)
+    if cut < max(last_link_end, limit // 2):
+        cut = limit - 3
+    return line[:cut].rstrip() + "...", True
+
+
+def _fetch_newest_log_entries(
+    log_id: str,
+    rules: dict,
+    count: int,
+    *,
+    inline_blocks: list[dict] | None = None,
+    raise_on_error: bool = False,
+) -> dict:
+    """Fetch only the newest `count` entries, stopping pagination early for newest-first."""
+    order = rules.get("log_order", "newest-first")
+    entry_mode = rules.get("log_entry", "heading_2")
+
+    if inline_blocks is not None:
+        sec, found = slice_section_blocks(inline_blocks, "Log")
+        log_blocks = sec[1:] if found else []
+        seg = segment_log_blocks(log_blocks, rules)
+        all_entries = seg["entries"]
+        selected = all_entries[:count] if order == "newest-first" else all_entries[-count:]
+        if order == "oldest-first":
+            selected = list(reversed(selected))
+        has_more_entries = len(all_entries) > len(selected)
+        total_chars = len("\n".join(render_blocks(log_blocks, show_ids=False, max_depth=1)))
+        return {
+            "entries": selected,
+            "has_more": has_more_entries,
+            "total_known_entries": len(all_entries),
+            "log_chars": total_chars,
+            "fetched_full": True,
+        }
+
+    if order == "newest-first":
+        collected: list[dict] = []
+        cursor = None
+        has_more_api = False
+        while True:
+            batch, has_more_api, cursor = fetch_children_page(
+                log_id, page_size=100, start_cursor=cursor, raise_on_error=raise_on_error
+            )
+            collected.extend(batch)
+            seg = segment_log_blocks(collected, rules)
+            # We have `count` complete entries as soon as we see at least count+1 entries, or no more pages
+            if len(seg["entries"]) > count or not has_more_api:
+                break
+        seg = segment_log_blocks(collected, rules)
+        selected = seg["entries"][:count]
+        has_more_entries = has_more_api or (len(seg["entries"]) > count)
+        # Only estimate full log chars if we fetched the whole page (or page 1 already exceeds budget)
+        fetched_chars = len("\n".join(render_blocks(collected, show_ids=False, max_depth=1)))
+        log_chars = fetched_chars if (not has_more_api or fetched_chars > get_budget(rules, "budget_log")) else None
+        return {
+            "entries": selected,
+            "has_more": has_more_entries,
+            "total_known_entries": len(seg["entries"]),
+            "log_chars": log_chars,
+            "fetched_full": not has_more_api,
+        }
+
+    # oldest-first: must paginate to the end to get the newest entries
+    all_blocks = fetch_children(log_id, raise_on_error=raise_on_error)
+    seg = segment_log_blocks(all_blocks, rules)
+    all_entries = seg["entries"]
+    selected = list(reversed(all_entries[-count:])) if count > 0 else []
+    total_chars = len("\n".join(render_blocks(all_blocks, show_ids=False, max_depth=1)))
+    return {
+        "entries": selected,
+        "has_more": len(all_entries) > len(selected),
+        "total_known_entries": len(all_entries),
+        "log_chars": total_chars,
+        "fetched_full": True,
+    }
+
+
+def cmd_wiki_use(args):
+    pid = hex32(args.registry_page)
+    page = api_request("GET", f"/pages/{pid}")
+    blocks = fetch_children(pid)
+    has_table = any(b.get("type") == "table" for b in blocks)
+    if not has_table:
+        print(f"Error: page '{extract_title(page)}' ({pid}) has no registry table.", file=sys.stderr)
+        sys.exit(1)
+    cfg = load_wiki_config()
+    cfg["registry"] = pid
+    cfg_path = save_wiki_config(cfg)
+    if args.json:
+        print(json.dumps({"registry": pid, "title": extract_title(page), "config": str(cfg_path)}, indent=2))
+    else:
+        print(f"Registry set to '{extract_title(page)}' ({pid}) in {cfg_path}")
+
+
+def cmd_wiki_list(args):
+    state = load_tidy_state()
+    local_failed = state.get("failed", {})
+    try:
+        wikis, _, _ = load_wiki_registry(raise_on_error=True)
+    except NotionAPIError as exc:
+        if local_failed:
+            for rec in local_failed.values():
+                print(
+                    format_failure_notice(
+                        rec.get("wiki", "unknown"),
+                        rec.get("reason", "unknown"),
+                        rec.get("state_text", "The live page did not change."),
+                    ),
+                    file=sys.stderr,
+                )
+        print(str(exc), file=sys.stderr)
+        sys.exit(1)
+
+    if args.json:
+        out = []
+        for w in wikis:
+            item = dict(w)
+            if w["name"] in local_failed:
+                item["tidy_failed"] = local_failed[w["name"]]
+            out.append(item)
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return
+
+    for rec in local_failed.values():
+        print(
+            format_failure_notice(
+                rec.get("wiki", "unknown"),
+                rec.get("reason", "unknown"),
+                rec.get("state_text", "The live page did not change."),
+            )
+        )
+        print()
+    for w in wikis:
+        print(f"{w['name']} | {w['type']} | {w['scope']} | {w['status']}")
+
+
+def cmd_wiki_orient(args):
+    state = load_tidy_state()
+    try:
+        wikis, _, _ = load_wiki_registry(raise_on_error=True)
+    except NotionAPIError as exc:
+        for rec in state.get("failed", {}).values():
+            print(
+                format_failure_notice(
+                    rec.get("wiki", "unknown"),
+                    rec.get("reason", "unknown"),
+                    rec.get("state_text", "The live page did not change."),
+                ),
+                file=sys.stderr,
+            )
+        print(str(exc), file=sys.stderr)
+        sys.exit(1)
+
+    wiki = resolve_wiki(wikis, args.name)
+    disc = discover_local_rules(wiki)
+    rules = disc["rules"]
+    hints = disc["hints"]
+    meta = disc["meta"]
+
+    notices: list[str] = []
+    failure_rec = get_wiki_failure_record(wiki["name"], rules)
+
+    # Index blocks
+    index_blocks = disc["index_blocks"]
+    if index_blocks is None and wiki.get("index_id"):
+        index_blocks = fetch_children(wiki["index_id"])
+    index_blocks = index_blocks or []
+
+    if rules.get("index") == "inline" or (wiki.get("index_id") and wiki.get("index_id") == wiki.get("log_id")):
+        idx_sec, idx_found = slice_section_blocks(index_blocks, "Index")
+        idx_render_blocks = idx_sec[1:] if idx_found else [b for b in index_blocks if b.get("type") != "heading_2"]
+        if idx_found:
+            notices.append(f"[Index sliced from inline landing page; run `notion-cli read {wiki['index_id']}` for full page]")
+    else:
+        idx_render_blocks = index_blocks
+
+    raw_index_lines = render_blocks(idx_render_blocks, show_ids=False, max_depth=2)
+    clipped_count = 0
+    index_lines: list[str] = []
+    for ln in raw_index_lines:
+        if args.full:
+            index_lines.append(ln)
+        else:
+            c_ln, was_clipped = clip_index_line(ln, 160)
+            if was_clipped:
+                clipped_count += 1
+            index_lines.append(c_ln)
+    if clipped_count:
+        notices.append(f"[clipped {clipped_count} Index line(s) to 160 chars; pass --full for full lines]")
+
+    # Log entries (NEVER fetch if log == retired!)
+    log_mode = rules.get("log", "page")
+    log_info = None
+    if log_mode == "retired":
+        log_section_lines = ["Log: retired (not fetched)."]
+    elif not wiki.get("log_id"):
+        log_section_lines = ["Log: none configured."]
+    else:
+        inline_src = index_blocks if (log_mode == "inline" or wiki["index_id"] == wiki["log_id"]) else None
+        log_info = _fetch_newest_log_entries(wiki["log_id"], rules, args.entries, inline_blocks=inline_src)
+        log_section_lines = []
+        for ent in log_info["entries"]:
+            log_section_lines.extend(render_blocks(ent["blocks"], show_ids=False, max_depth=2))
+        if not log_section_lines:
+            log_section_lines = ["(no dated entries found)"]
+        if log_info["has_more"]:
+            notices.append(
+                f"[showing newest {len(log_info['entries'])} Log entries; more exist — pass `--entries {args.entries * 3}` or run `notion-cli read {wiki['log_id']}`]"
+            )
+
+    due = maintenance_due_reason(rules, log_chars=(log_info["log_chars"] if log_info else None))
+    if meta.get("had_other_sections"):
+        notices.append(f"[Schema shows Local conventions only; run `notion-cli read {disc['rules_page_id']}` for full Schema]")
+
+    if args.json:
+        out = {
+            "wiki": wiki,
+            "rules": rules,
+            "hints": hints,
+            "maintenance_due": due,
+            "failure": failure_rec,
+            "index": index_lines,
+            "log": log_section_lines,
+            "notices": notices,
+        }
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return
+
+    out_lines: list[str] = [f"# {wiki['name']}"]
+    out_lines.append(f"Type: {wiki['type']} | Status: {wiki['status']} | Index: {wiki['index_id']} | Log: {'retired' if log_mode == 'retired' else wiki['log_id']}")
+    if failure_rec:
+        out_lines.append("")
+        out_lines.append(
+            format_failure_notice(
+                failure_rec.get("wiki", wiki["name"]),
+                failure_rec.get("reason", "unknown"),
+                failure_rec.get("state_text", "The live page did not change."),
+            )
+        )
+    if due:
+        out_lines.append(f"maintenance due: {due}")
+
+    out_lines.append("")
+    out_lines.append("## Local conventions")
+    if meta["found"]:
+        out_lines.append("```text")
+        out_lines.append(serialize_local_rules(rules, meta.get("key_order")))
+        out_lines.append("```")
+        out_lines.extend(hints)
+    else:
+        out_lines.append("(defaults — no Local conventions block on Schema/landing page)")
+
+    out_lines.append("")
+    out_lines.append(f"## Recent Log (newest {args.entries})")
+    log_text = "\n".join(log_section_lines)
+    # Cap huge non-full orient output safely at 11,500 chars total, never silently
+    header_len = sum(len(x) + 1 for x in out_lines)
+    idx_text = "\n".join(index_lines)
+    if not args.full:
+        max_log_budget = max(2500, 11000 - header_len - min(len(idx_text), 5500))
+        if len(log_text) > max_log_budget:
+            cut = log_text.rfind("\n", 0, max_log_budget)
+            if cut < max_log_budget // 2:
+                cut = max_log_budget
+            total_l = len(log_text)
+            log_text = log_text[:cut].rstrip()
+            notices.append(
+                f"[truncated Recent Log to {len(log_text)} of {total_l} chars; pass --full or run `notion-cli read {wiki['log_id']}`]"
+            )
+    out_lines.append(log_text)
+
+    out_lines.append("")
+    out_lines.append("## Index")
+    if not args.full:
+        used_so_far = sum(len(x) + 1 for x in out_lines) + sum(len(n) + 1 for n in notices) + 200
+        rem_idx = max(1500, 11800 - used_so_far)
+        if len(idx_text) > rem_idx:
+            cut = idx_text.rfind("\n", 0, rem_idx)
+            if cut < rem_idx // 2:
+                cut = rem_idx
+            total_i = len(idx_text)
+            idx_text = idx_text[:cut].rstrip()
+            notices.append(
+                f"[truncated Index to {len(idx_text)} of {total_i} chars; pass --full or run `notion-cli read {wiki['index_id']}`]"
+            )
+    out_lines.append(idx_text)
+
+    if notices:
+        out_lines.append("")
+        out_lines.extend(notices)
+
+    print("\n".join(out_lines))
+
+
+def cmd_wiki_recent(args):
+    wikis, _, _ = load_wiki_registry()
+    targets = [resolve_wiki(wikis, n) for n in args.names] if args.names else wikis
+    results = []
+    for w in targets:
+        try:
+            disc = discover_local_rules(w, raise_on_error=True)
+            rules = disc["rules"]
+            failure_rec = get_wiki_failure_record(w["name"], rules)
+            if rules.get("log") == "retired":
+                results.append({"name": w["name"], "status": "retired", "entries": [], "failure": failure_rec})
+                continue
+            if not w.get("log_id"):
+                results.append({"name": w["name"], "status": "no_log", "entries": [], "failure": failure_rec})
+                continue
+            inline_src = None
+            if rules.get("log") == "inline" or w["index_id"] == w["log_id"]:
+                inline_src = disc["index_blocks"] or fetch_children(w["index_id"], raise_on_error=True)
+            log_info = _fetch_newest_log_entries(
+                w["log_id"], rules, args.entries, inline_blocks=inline_src, raise_on_error=True
+            )
+            rendered_entries = [
+                "\n".join(render_blocks(ent["blocks"], show_ids=False, max_depth=1))
+                for ent in log_info["entries"]
+            ]
+            results.append({"name": w["name"], "status": "ok", "entries": rendered_entries, "failure": failure_rec})
+        except NotionAPIError as exc:
+            results.append({"name": w["name"], "status": "error", "error": str(exc), "entries": []})
+
+    if args.json:
+        print(json.dumps(results, indent=2, ensure_ascii=False))
+        return
+
+    for item in results:
+        print(f"## {item['name']}")
+        if item.get("failure"):
+            frec = item["failure"]
+            print(format_failure_notice(frec.get("wiki", item["name"]), frec.get("reason", ""), frec.get("state_text", "")))
+        if item["status"] == "retired":
+            print("Log retired (skipped).")
+        elif item["status"] == "error":
+            print(f"Error: {item['error']}")
+        elif not item["entries"]:
+            print("(no dated entries)")
+        else:
+            for e in item["entries"]:
+                print(e)
+        print()
+
+
+def _parse_entry_markdown(raw_text: str) -> tuple[dt.date, str, list[dict]]:
+    """Validate and parse entry.md. Returns (entry_date, heading_text, body_blocks)."""
+    lines = raw_text.splitlines()
+    first_idx = next((i for i, ln in enumerate(lines) if ln.strip()), None)
+    if first_idx is None:
+        print("Error: entry file is empty.", file=sys.stderr)
+        sys.exit(4)
+    first_line = lines[first_idx].strip()
+    m = re.match(r"^##\s+(\d{4})-(\d{2})-(\d{2})\b(.*)$", first_line)
+    if not m:
+        print(
+            "Error: entry line 1 must be `## YYYY-MM-DD — Title` (found no valid date heading).",
+            file=sys.stderr,
+        )
+        sys.exit(4)
+    try:
+        edate = dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        print(f"Error: invalid date in heading: {first_line}", file=sys.stderr)
+        sys.exit(4)
+    heading_text = first_line[3:].strip()
+    body_md = "\n".join(lines[first_idx + 1 :])
+    body_blocks = md_to_blocks(body_md) if body_md.strip() else []
+    return edate, heading_text, body_blocks
+
+
+def _make_entry_heading_block(heading_text: str, entry_type: str) -> dict:
+    btype = entry_type if entry_type in ("heading_2", "heading_3", "paragraph") else "heading_2"
+    return {
+        "object": "block",
+        "type": btype,
+        btype: {"rich_text": md_to_rich_text(heading_text)},
+    }
+
+
+def _update_last_updated_block(blocks: list[dict], today_str: str) -> str | None:
+    """Update the first 'Last updated: YYYY-MM-DD' block on the page if present."""
+    for blk in blocks:
+        btype = blk.get("type", "")
+        if btype not in ("paragraph", "callout", "quote"):
+            continue
+        raw = _block_plain_text(blk)
+        if not LAST_UPDATED_RE.search(raw):
+            continue
+        rendered = rich_text_to_str((blk.get(btype) or {}).get("rich_text", []))
+        new_text = LAST_UPDATED_RE.sub(rf"\g<1>{today_str}", rendered, count=1)
+        if new_text == rendered:
+            return hex32(blk.get("id", ""))
+        bid = hex32(blk.get("id", ""))
+        api_request("PATCH", f"/blocks/{bid}", {btype: {"rich_text": md_to_rich_text(new_text)}})
+        return bid
+    return None
+
+
+def cmd_wiki_log(args):
+    raw_text = _read_text_arg(args).strip()
+    if not raw_text:
+        print("Error: provide entry content via --file, --stdin, or --text.", file=sys.stderr)
+        sys.exit(4)
+
+    edate, heading_text, body_blocks = _parse_entry_markdown(raw_text)
+
+    if len(raw_text) > 2500 and not args.allow_long:
+        print(
+            f"Error: entry is {len(raw_text)} characters (limit 2,500). Put the detail on a dedicated page and link it from the Log, or pass --allow-long.",
+            file=sys.stderr,
+        )
+        sys.exit(4)
+    if len(raw_text) > 1200:
+        print(
+            f"Warning: entry is {len(raw_text)} characters (>1,200). Put detailed notes on a dedicated page and link it.",
+            file=sys.stderr,
+        )
+
+    wikis, _, _ = load_wiki_registry()
+    wiki = resolve_wiki(wikis, args.name)
+    disc = discover_local_rules(wiki)
+    rules = disc["rules"]
+
+    failure_rec = get_wiki_failure_record(wiki["name"], rules)
+    if failure_rec:
+        print(
+            format_failure_notice(
+                failure_rec.get("wiki", wiki["name"]),
+                failure_rec.get("reason", "unknown"),
+                failure_rec.get("state_text", "The live page did not change."),
+            ),
+            file=sys.stderr,
+        )
+
+    log_mode = rules.get("log", "page")
+    if log_mode == "retired":
+        hint_note = f" Hints: {' '.join(disc['hints'])}" if disc["hints"] else ""
+        print(f"Error: Log for '{wiki['name']}' is retired. Do not write to it.{hint_note}", file=sys.stderr)
+        sys.exit(4)
+
+    target_page_id = wiki.get("log_id", "")
+    if not target_page_id:
+        print(f"Error: wiki '{wiki['name']}' has no Log page ID.", file=sys.stderr)
+        sys.exit(4)
+
+    all_page_blocks = (
+        disc["index_blocks"]
+        if (log_mode == "inline" and disc["index_blocks"] is not None and wiki["index_id"] == target_page_id)
+        else fetch_children(target_page_id)
+    )
+
+    # Locate target slice (whole page or Log section of inline page)
+    log_section_anchor_id: str | None = None
+    if log_mode == "inline" or wiki["index_id"] == target_page_id:
+        sec, found = slice_section_blocks(all_page_blocks, "Log")
+        if not found:
+            print(
+                f"Error: inline wiki '{wiki['name']}' has no Log heading; cannot guess insert position.",
+                file=sys.stderr,
+            )
+            sys.exit(4)
+        log_section_anchor_id = hex32(sec[0].get("id", ""))
+        scope_blocks = sec[1:]
+    else:
+        scope_blocks = all_page_blocks
+
+    order = rules.get("log_order", "newest-first")
+    group = rules.get("log_group", "none")
+    entry_type = rules.get("log_entry", "heading_2")
+    day_mode = rules.get("log_day", "per-session")
+
+    seg = segment_log_blocks(scope_blocks, rules)
+    entries = seg["entries"]
+
+    # Ambiguity check 1: undated non-header headings with zero dated entries
+    if not entries and not seg["month_headings"]:
+        non_header_headings = [
+            b for b in seg["header_blocks"]
+            if b.get("type") in HEADING_LEVELS and _norm_heading(_block_plain_text(b)) != "log"
+        ]
+        if non_header_headings:
+            print(
+                f"Error: Log for '{wiki['name']}' has undated section headings and no dated entries; cannot guess insert position.",
+                file=sys.stderr,
+            )
+            sys.exit(4)
+
+    # Ambiguity check 2: existing entries run strictly opposite to configured log_order
+    if len(entries) >= 2:
+        first_d, last_d = entries[0]["date"], entries[-1]["date"]
+        if order == "newest-first" and first_d < last_d:
+            print(
+                f"Error: Log dates appear oldest-first ({first_d} before {last_d}), conflicting with log_order: newest-first. Update Local conventions before writing.",
+                file=sys.stderr,
+            )
+            sys.exit(4)
+        if order == "oldest-first" and first_d > last_d:
+            print(
+                f"Error: Log dates appear newest-first ({first_d} before {last_d}), conflicting with log_order: oldest-first. Update Local conventions before writing.",
+                file=sys.stderr,
+            )
+            sys.exit(4)
+
+    # Duplicate check
+    norm_new = re.sub(r"\s+", " ", heading_text.strip()).casefold()
+    for ent in entries:
+        norm_existing = re.sub(r"\s+", " ", ent["heading_text"].strip()).casefold()
+        if norm_existing == norm_new:
+            print(f"Error: duplicate entry heading already exists: '{heading_text}'.", file=sys.stderr)
+            sys.exit(4)
+
+    # Determine blocks to write and insertion anchor
+    blocks_to_write: list[dict] = []
+    insert_mode = "append"  # append | prepend | after
+    anchor_id: str | None = None
+
+    same_day_entry = next((e for e in entries if e["date"] == edate), None) if day_mode == "per-day" else None
+
+    if same_day_entry is not None:
+        if not body_blocks:
+            print(f"Error: per-day entry for {edate.isoformat()} has no bullets to add.", file=sys.stderr)
+            sys.exit(4)
+        existing_texts = {_block_plain_text(b).strip() for b in same_day_entry["blocks"][1:]}
+        new_texts = ["".join(s.get("text", {}).get("content", "") for s in b[b["type"]].get("rich_text", [])).strip() for b in body_blocks]
+        if all(t in existing_texts for t in new_texts if t):
+            print(f"Error: duplicate bullets for {edate.isoformat()}.", file=sys.stderr)
+            sys.exit(4)
+        blocks_to_write = body_blocks
+        insert_mode = "after"
+        if order == "oldest-first":
+            anchor_id = hex32(same_day_entry["blocks"][-1].get("id", ""))
+        else:
+            anchor_id = hex32(same_day_entry["heading_block"].get("id", ""))
+    else:
+        heading_blk = _make_entry_heading_block(heading_text, entry_type)
+        entry_blocks = [heading_blk] + body_blocks
+        month_str = f"{edate.year:04d}-{edate.month:02d}"
+
+        if group == "month":
+            if month_str in seg["month_headings"]:
+                m_blk = seg["month_headings"][month_str]
+                blocks_to_write = entry_blocks
+                if order == "newest-first":
+                    insert_mode = "after"
+                    anchor_id = hex32(m_blk.get("id", ""))
+                else:
+                    # Insert after the last entry in that month
+                    same_m = [e for e in entries if e["month"] == month_str]
+                    insert_mode = "after"
+                    anchor_id = hex32(same_m[-1]["blocks"][-1].get("id", "")) if same_m else hex32(m_blk.get("id", ""))
+            else:
+                month_blk = {"object": "block", "type": "heading_2", "heading_2": {"rich_text": md_to_rich_text(month_str)}}
+                blocks_to_write = [month_blk] + entry_blocks
+                if order == "newest-first":
+                    if seg["header_blocks"]:
+                        insert_mode = "after"
+                        anchor_id = hex32(seg["header_blocks"][-1].get("id", ""))
+                    elif log_section_anchor_id:
+                        insert_mode = "after"
+                        anchor_id = log_section_anchor_id
+                    elif entries or seg["month_headings"]:
+                        insert_mode = "prepend"
+                    else:
+                        insert_mode = "append"
+                else:
+                    if log_section_anchor_id and scope_blocks:
+                        insert_mode = "after"
+                        anchor_id = hex32(scope_blocks[-1].get("id", ""))
+                    elif log_section_anchor_id:
+                        insert_mode = "after"
+                        anchor_id = log_section_anchor_id
+                    else:
+                        insert_mode = "append"
+        else:
+            blocks_to_write = entry_blocks
+            if order == "newest-first":
+                if entries:
+                    first_entry_id = hex32(entries[0]["heading_block"].get("id", ""))
+                    idx_first = next(
+                        (i for i, b in enumerate(all_page_blocks) if hex32(b.get("id", "")) == first_entry_id),
+                        0,
+                    )
+                    if idx_first == 0:
+                        insert_mode = "prepend"
+                    else:
+                        insert_mode = "after"
+                        anchor_id = hex32(all_page_blocks[idx_first - 1].get("id", ""))
+                elif seg["header_blocks"]:
+                    insert_mode = "after"
+                    anchor_id = hex32(seg["header_blocks"][-1].get("id", ""))
+                elif log_section_anchor_id:
+                    insert_mode = "after"
+                    anchor_id = log_section_anchor_id
+                else:
+                    insert_mode = "append"
+            else:
+                if log_section_anchor_id and scope_blocks:
+                    insert_mode = "after"
+                    anchor_id = hex32(scope_blocks[-1].get("id", ""))
+                elif log_section_anchor_id:
+                    insert_mode = "after"
+                    anchor_id = log_section_anchor_id
+                else:
+                    insert_mode = "append"
+
+    if args.dry_run:
+        plan_obj = {
+            "dry_run": True,
+            "wiki": wiki["name"],
+            "page_id": target_page_id,
+            "insert_mode": insert_mode,
+            "anchor_id": anchor_id,
+            "blocks_count": len(blocks_to_write),
+            "heading": heading_text,
+        }
+        if args.json:
+            print(json.dumps(plan_obj, indent=2, ensure_ascii=False))
+        else:
+            print(f"[dry-run] Would write {len(blocks_to_write)} block(s) to {wiki['name']} ({target_page_id}) via {insert_mode}" + (f" after {anchor_id}" if anchor_id else ""))
+        return
+
+    # Execute write in chunks of 100
+    created_ids: list[str] = []
+    cur_anchor = anchor_id
+    cur_prepend = insert_mode == "prepend"
+    for offset in range(0, len(blocks_to_write), 100):
+        chunk = blocks_to_write[offset : offset + 100]
+        payload: dict = {"children": chunk}
+        version = NOTION_VERSION
+        if cur_prepend and offset == 0:
+            version = NOTION_POS_VERSION
+            payload["position"] = {"type": "start"}
+        elif cur_anchor:
+            payload["after"] = cur_anchor
+        res = api_request("PATCH", f"/blocks/{target_page_id}/children", payload, version=version)
+        added = res.get("results", [])
+        created_ids.extend(hex32(b.get("id", "")) for b in added if b.get("id"))
+        if added and (cur_anchor or cur_prepend):
+            cur_anchor = added[-1].get("id")
+            cur_prepend = False
+
+    # Update Last updated if present
+    updated_lu = _update_last_updated_block(all_page_blocks, _today_date().isoformat())
+
+    # Mandatory read-back verification (entry + both neighbours)
+    verify_blocks = fetch_children(target_page_id)
+    id_positions = {hex32(b.get("id", "")): idx for idx, b in enumerate(verify_blocks)}
+    missing = [cid for cid in created_ids if cid not in id_positions]
+    if not created_ids or missing:
+        print(
+            f"Error: read-back verification failed on {wiki['name']} ({target_page_id}). Written heading: '{heading_text}' (created_ids={created_ids}, missing={missing}).",
+            file=sys.stderr,
+        )
+        sys.exit(5)
+
+    first_pos = min(id_positions[cid] for cid in created_ids)
+    last_pos = max(id_positions[cid] for cid in created_ids)
+    prev_blk = verify_blocks[first_pos - 1] if first_pos > 0 else None
+    next_blk = verify_blocks[last_pos + 1] if last_pos + 1 < len(verify_blocks) else None
+    written_slice = verify_blocks[first_pos : last_pos + 1]
+
+    # Check maintenance due
+    log_chars = len("\n".join(render_blocks(verify_blocks, show_ids=False, max_depth=1))) if log_mode == "page" else None
+    due = maintenance_due_reason(rules, log_chars=log_chars)
+
+    if args.json:
+        out = {
+            "ok": True,
+            "wiki": wiki["name"],
+            "page_id": target_page_id,
+            "created_ids": created_ids,
+            "last_updated_block": updated_lu,
+            "previous": render_blocks([prev_blk], show_ids=False, max_depth=1)[0] if prev_blk else None,
+            "written": render_blocks(written_slice, show_ids=False, max_depth=1),
+            "next": render_blocks([next_blk], show_ids=False, max_depth=1)[0] if next_blk else None,
+            "maintenance_due": due,
+        }
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return
+
+    print(f"Logged to {wiki['name']} ({target_page_id}): {heading_text}")
+    if updated_lu:
+        print(f"Updated Last updated block: {updated_lu}")
+    print("Read-back:")
+    if prev_blk:
+        print("  [before] " + " ".join(render_blocks([prev_blk], show_ids=False, max_depth=1)))
+    for ln in render_blocks(written_slice, show_ids=False, max_depth=1):
+        print("  [wrote]  " + ln)
+    if next_blk:
+        print("  [after]  " + " ".join(render_blocks([next_blk], show_ids=False, max_depth=1)))
+    if due:
+        print(f"maintenance due: {due}")
+
+
+def _create_page_raw(parent_id: str, title: str, body_md: str = "", *, raise_on_error: bool = True) -> dict:
+    blocks = md_to_blocks(body_md) if body_md else []
+    payload: dict = {
+        "parent": {"page_id": normalize_id(parent_id)},
+        "properties": {"title": {"title": md_to_rich_text(title)}},
+    }
+    if blocks:
+        payload["children"] = blocks[:100]
+    res = api_request("POST", "/pages", payload, raise_on_error=raise_on_error)
+    cid = hex32(res.get("id", ""))
+    for offset in range(100, len(blocks), 100):
+        api_request("PATCH", f"/blocks/{cid}/children", {"children": blocks[offset : offset + 100]}, raise_on_error=raise_on_error)
+    return res
+
+
+def cmd_wiki_init_home(args):
+    parent_id = hex32(args.parent)
+    title = args.title or "Wiki Home"
+    existing_children = fetch_children(parent_id)
+    dup_id = _find_child_page_id(existing_children, title)
+    if dup_id:
+        print(
+            f"Error: a page named '{title}' already exists under {parent_id} ({dup_id}). Will not create a duplicate.",
+            file=sys.stderr,
+        )
+        sys.exit(4)
+
+    today_str = _today_date().isoformat()
+    created: dict[str, str] = {}
+    try:
+        home = _create_page_raw(parent_id, title, f"Wiki federation home.\n\nLast updated: {today_str}\n")
+        created["wiki_home"] = hex32(home["id"])
+
+        schema = _create_page_raw(created["wiki_home"], "Schema", GENERIC_HOME_SCHEMA_MD)
+        created["schema"] = hex32(schema["id"])
+
+        log_md = f"Cross-cutting wiki events.\n\nLast updated: {today_str}\n\n## {today_str} — Wiki Home created\n- Created Wiki Home with Index, Log, and Schema.\n"
+        log_pg = _create_page_raw(created["wiki_home"], "Log", log_md)
+        created["log"] = hex32(log_pg["id"])
+
+        index_md = "\n".join(
+            [
+                "The federation registry. One row per wiki.",
+                f"Last updated: {today_str}",
+                "# Registry",
+                "| Wiki | Type | Scope | Maintainer | Status | Index | Log |",
+                "| --- | --- | --- | --- | --- | --- | --- |",
+            ]
+        )
+        idx_pg = _create_page_raw(created["wiki_home"], "Index", index_md)
+        created["index"] = hex32(idx_pg["id"])
+
+        cfg = load_wiki_config()
+        cfg["registry"] = created["index"]
+        cfg_path = save_wiki_config(cfg)
+    except NotionAPIError as exc:
+        print(f"Error during init-home: {exc}", file=sys.stderr)
+        print(f"Created pages so far: {json.dumps(created)}", file=sys.stderr)
+        if "index" in created:
+            print(f"Next step: run `notion-cli wiki use {created['index']}`", file=sys.stderr)
+        elif "wiki_home" in created:
+            print(f"Next step: inspect {created['wiki_home']} and create any missing child pages (Schema, Log, Index), then run `notion-cli wiki use <index_id>`.", file=sys.stderr)
+        sys.exit(1)
+
+    out = {"ok": True, **created, "config": str(cfg_path)}
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        print(f"Created {title} ({created['wiki_home']})")
+        print(f"  Index (registry): {created['index']}")
+        print(f"  Log:              {created['log']}")
+        print(f"  Schema:           {created['schema']}")
+        print(f"Saved registry in {cfg_path}")
+
+
+def cmd_wiki_init(args):
+    wikis, table_id, home_id = load_wiki_registry()
+    if not table_id:
+        print("Error: registry Index page has no Registry table.", file=sys.stderr)
+        sys.exit(1)
+
+    name = args.name.strip()
+    if any(w["name"].casefold() == name.casefold() for w in wikis):
+        print(f"Error: wiki '{name}' already exists in the registry. Will not create a duplicate.", file=sys.stderr)
+        sys.exit(4)
+
+    parent_id = hex32(args.parent) if args.parent else home_id
+    if not parent_id:
+        print("Error: could not determine parent page; pass --parent <page_id>.", file=sys.stderr)
+        sys.exit(1)
+
+    existing_children = fetch_children(parent_id)
+    dup_id = _find_child_page_id(existing_children, name)
+    if dup_id:
+        print(
+            f"Error: a child page named '{name}' already exists under {parent_id} ({dup_id}). Will not create a duplicate.",
+            file=sys.stderr,
+        )
+        sys.exit(4)
+
+    today_str = _today_date().isoformat()
+    maintainer = args.maintainer or "Shared"
+    created: dict[str, str] = {}
+    try:
+        land = _create_page_raw(
+            parent_id,
+            name,
+            f"Type: {args.type} · Maintainer: {maintainer} · Last updated: {today_str} · Status: Current\n\n{args.scope}\n",
+        )
+        created["landing"] = hex32(land["id"])
+
+        idx_md = "\n".join(
+            [
+                f"Map of the {name} wiki. One-line summary per page.",
+                f"Last updated: {today_str}",
+                "# Concepts",
+                "# Components",
+                "# Decisions",
+                "# Runbooks",
+                "# Sessions",
+            ]
+        )
+        idx = _create_page_raw(created["landing"], "Index", idx_md)
+        created["index"] = hex32(idx["id"])
+
+        log_md = "\n".join(
+            [
+                f"Chronological log for {name}.",
+                f"Last updated: {today_str}",
+                f"## {today_str} — Wiki created",
+                f"- Initialized {name} ({args.type}): {args.scope}.",
+            ]
+        )
+        lg = _create_page_raw(created["landing"], "Log", log_md)
+        created["log"] = hex32(lg["id"])
+
+        schema_md = "\n".join(
+            [
+                f"Local schema delta for {name}.",
+                "## Local conventions",
+                "```text",
+                "wiki-rules: 1",
+                "index: page",
+                "log: page",
+                "log_order: newest-first",
+                "log_group: none",
+                "log_entry: heading_2",
+                "log_day: per-session",
+                "maintenance: auto",
+                "```",
+            ]
+        )
+        sch = _create_page_raw(created["landing"], "Schema", schema_md)
+        created["schema"] = hex32(sch["id"])
+
+        # Add registry row LAST so no half-made wiki is registered
+        cells = [
+            md_to_rich_text(name),
+            md_to_rich_text(args.type),
+            md_to_rich_text(args.scope),
+            md_to_rich_text(maintainer),
+            md_to_rich_text("Current"),
+            md_to_rich_text(f"[Open](notion://{created['index']})"),
+            md_to_rich_text(f"[Open](notion://{created['log']})"),
+        ]
+        api_request(
+            "PATCH",
+            f"/blocks/{table_id}/children",
+            {"children": [{"object": "block", "type": "table_row", "table_row": {"cells": cells}}]},
+            raise_on_error=True,
+        )
+    except NotionAPIError as exc:
+        print(f"Error during wiki init: {exc}", file=sys.stderr)
+        print(f"Created pages so far: {json.dumps(created)}", file=sys.stderr)
+        if "index" in created and "log" in created:
+            print(
+                f"Next step: add the registry row with `notion-cli add-row {table_id} \"{name}\" \"{args.type}\" \"{args.scope}\" \"{maintainer}\" \"Current\" \"[Open](notion://{created['index']})\" \"[Open](notion://{created['log']})\"`",
+                file=sys.stderr,
+            )
+        else:
+            print("Next step: finish creating missing child pages under landing, then add the registry row.", file=sys.stderr)
+        sys.exit(1)
+
+    out = {"ok": True, "name": name, **created, "registry_table": table_id}
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        print(f"Initialized wiki '{name}'")
+        print(f"  Landing: {created['landing']}")
+        print(f"  Index:   {created['index']}")
+        print(f"  Log:     {created['log']}")
+        print(f"  Schema:  {created['schema']}")
+        print(f"  Registered in table {table_id}")
+
+
+def cmd_wiki_check(args):
+    wikis, _, _ = load_wiki_registry()
+    targets = [resolve_wiki(wikis, n) for n in args.names] if args.names else wikis
+    results = []
+    any_fail = False
+
+    for w in targets:
+        rec = {
+            "name": w["name"],
+            "ok": True,
+            "landing": "skip",
+            "index": "skip",
+            "log": "skip",
+            "first_link": "none",
+            "errors": [],
+        }
+        try:
+            disc = discover_local_rules(w, raise_on_error=True)
+            rules = disc["rules"]
+            landing_id = disc["landing_id"] or w.get("landing_id", "")
+            index_id = w.get("index_id", "")
+            log_id = w.get("log_id", "")
+
+            if landing_id:
+                try:
+                    lp = api_request("GET", f"/pages/{landing_id}", raise_on_error=True)
+                    if lp.get("archived"):
+                        rec["landing"] = "archived"
+                        rec["errors"].append(f"landing {landing_id} is archived")
+                    else:
+                        rec["landing"] = "ok"
+                except NotionAPIError as exc:
+                    rec["landing"] = "fail"
+                    rec["errors"].append(f"landing {landing_id}: {exc.message}")
+            else:
+                rec["landing"] = "missing"
+                rec["errors"].append("landing page ID could not be resolved")
+
+            idx_blocks = disc["index_blocks"]
+            if index_id:
+                try:
+                    ip = api_request("GET", f"/pages/{index_id}", raise_on_error=True)
+                    if ip.get("archived"):
+                        rec["index"] = "archived"
+                        rec["errors"].append(f"index {index_id} is archived")
+                    else:
+                        rec["index"] = "ok"
+                        if idx_blocks is None:
+                            idx_blocks = fetch_children(index_id, raise_on_error=True)
+                except NotionAPIError as exc:
+                    rec["index"] = "fail"
+                    rec["errors"].append(f"index {index_id}: {exc.message}")
+            else:
+                rec["index"] = "missing"
+                rec["errors"].append("missing index ID")
+
+            if rules.get("log") == "retired":
+                rec["log"] = "retired (skipped)"
+            elif log_id:
+                try:
+                    lgp = api_request("GET", f"/pages/{log_id}", raise_on_error=True)
+                    if lgp.get("archived"):
+                        rec["log"] = "archived"
+                        rec["errors"].append(f"log {log_id} is archived")
+                    else:
+                        rec["log"] = "ok"
+                except NotionAPIError as exc:
+                    rec["log"] = "fail"
+                    rec["errors"].append(f"log {log_id}: {exc.message}")
+            else:
+                rec["log"] = "missing"
+                rec["errors"].append("missing log ID")
+
+            # Check first Index link (fetch table rows if Index uses a table)
+            if idx_blocks:
+                expanded = []
+                for b in idx_blocks:
+                    if b.get("type") == "table":
+                        b_copy = dict(b)
+                        b_copy["children"] = fetch_children(hex32(b["id"]), raise_on_error=True)
+                        expanded.append(b_copy)
+                    else:
+                        expanded.append(b)
+                skip_self = {x for x in (index_id, log_id, landing_id, disc.get("schema_id", "")) if x}
+                links = [lid for lid in _extract_all_page_ids_from_blocks(expanded) if lid not in skip_self]
+                if links:
+                    first_id = links[0]
+                    try:
+                        fp = api_request("GET", f"/pages/{first_id}", raise_on_error=True)
+                        if fp.get("archived"):
+                            rec["first_link"] = f"archived ({first_id})"
+                            rec["errors"].append(f"first link {first_id} is archived")
+                        else:
+                            rec["first_link"] = f"ok ({first_id})"
+                    except NotionAPIError as exc:
+                        rec["first_link"] = f"fail ({first_id})"
+                        rec["errors"].append(f"first link {first_id}: {exc.message}")
+        except NotionAPIError as exc:
+            rec["errors"].append(exc.message)
+
+        if rec["errors"]:
+            rec["ok"] = False
+            any_fail = True
+        results.append(rec)
+
+    if args.json:
+        print(json.dumps(results, indent=2, ensure_ascii=False))
+    else:
+        for r in results:
+            tag = "PASS" if r["ok"] else "FAIL"
+            detail = f"landing={r['landing']} index={r['index']} log={r['log']} first_link={r['first_link']}"
+            if r["errors"]:
+                detail += " | " + "; ".join(r["errors"])
+            print(f"[{tag}] {r['name']}: {detail}")
+    if any_fail:
+        sys.exit(1)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="notion-cli", description="Unified CLI for Notion wikis, tasks, and sprints")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1403,6 +3304,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_read.add_argument("page_id", help="Notion page ID or URL")
     p_read.add_argument("--ids", action="store_true", help="Prefix each block with its block ID")
     p_read.add_argument("--depth", type=int, default=2, help="Max nested block depth (default 2)")
+    p_read.add_argument("--section", help="Render only the section under this heading")
+    p_read.add_argument("--max-chars", type=int, help="Cap rendered Markdown length with an explicit notice")
     p_read.add_argument("--json", action="store_true", help="Emit JSON with metadata, properties, and markdown")
     p_read.set_defaults(func=cmd_read)
 
@@ -1506,6 +3409,63 @@ def build_parser() -> argparse.ArgumentParser:
     p_comments.add_argument("--limit", type=int, default=0, help="Show only the newest N comments")
     p_comments.add_argument("--json", action="store_true")
     p_comments.set_defaults(func=cmd_comments)
+
+    # Wiki federation subcommands
+    p_wiki = sub.add_parser("wiki", help="Read, update, initialize, and maintain federated Notion wikis")
+    wsub = p_wiki.add_subparsers(dest="wiki_cmd", required=True)
+
+    pw_use = wsub.add_parser("use", help="Verify a registry page and save its ID in ~/.config/notion-cli/wiki.json")
+    pw_use.add_argument("registry_page", help="Registry Index page ID or URL")
+    pw_use.add_argument("--json", action="store_true")
+    pw_use.set_defaults(func=cmd_wiki_use)
+
+    pw_list = wsub.add_parser("list", help="List registered and extra wikis")
+    pw_list.add_argument("--json", action="store_true")
+    pw_list.set_defaults(func=cmd_wiki_list)
+
+    pw_orient = wsub.add_parser("orient", help="Print local rules, newest Log entries, and clipped Index for one wiki")
+    pw_orient.add_argument("name", help="Wiki name")
+    pw_orient.add_argument("--entries", type=int, default=5, help="Number of newest Log entries (default 5)")
+    pw_orient.add_argument("--full", action="store_true", help="Do not clip Index lines or truncate output")
+    pw_orient.add_argument("--json", action="store_true")
+    pw_orient.set_defaults(func=cmd_wiki_orient)
+
+    pw_recent = wsub.add_parser("recent", help="Print newest Log entries across one or more wikis")
+    pw_recent.add_argument("names", nargs="*", help="Wiki names (default: all wikis)")
+    pw_recent.add_argument("--entries", type=int, default=1, help="Number of newest entries per wiki (default 1)")
+    pw_recent.add_argument("--json", action="store_true")
+    pw_recent.set_defaults(func=cmd_wiki_recent)
+
+    pw_log = wsub.add_parser("log", help="Safely insert a dated entry into a wiki Log")
+    pw_log.add_argument("name", help="Wiki name")
+    g_wlog = pw_log.add_mutually_exclusive_group(required=True)
+    g_wlog.add_argument("--file", help="Path to Markdown entry file")
+    g_wlog.add_argument("--stdin", action="store_true", help="Read Markdown entry from stdin")
+    g_wlog.add_argument("--text", help="Inline Markdown entry text")
+    pw_log.add_argument("--dry-run", action="store_true", help="Print planned insert without modifying Notion")
+    pw_log.add_argument("--allow-long", action="store_true", help="Allow entries over 2,500 characters")
+    pw_log.add_argument("--json", action="store_true")
+    pw_log.set_defaults(func=cmd_wiki_log)
+
+    pw_inith = wsub.add_parser("init-home", help="Create Wiki Home (Index, Log, Schema) and run wiki use")
+    pw_inith.add_argument("parent", help="Parent Notion page ID or URL")
+    pw_inith.add_argument("--title", default="Wiki Home", help="Home page title (default: Wiki Home)")
+    pw_inith.add_argument("--json", action="store_true")
+    pw_inith.set_defaults(func=cmd_wiki_init_home)
+
+    pw_init = wsub.add_parser("init", help="Create a new wiki (Index, Log, Schema) and register it last")
+    pw_init.add_argument("name", help="New wiki name")
+    pw_init.add_argument("--type", required=True, help="Wiki type (e.g. Product, Service · Product, Practice)")
+    pw_init.add_argument("--scope", required=True, help="One-line scope description")
+    pw_init.add_argument("--parent", help="Parent Notion page ID or URL (default: Wiki Home)")
+    pw_init.add_argument("--maintainer", default="Shared", help="Maintainer label (default: Shared)")
+    pw_init.add_argument("--json", action="store_true")
+    pw_init.set_defaults(func=cmd_wiki_init)
+
+    pw_check = wsub.add_parser("check", help="Read-only check that landing, Index, Log, and first Index link open")
+    pw_check.add_argument("names", nargs="*", help="Wiki names (default: all wikis)")
+    pw_check.add_argument("--json", action="store_true")
+    pw_check.set_defaults(func=cmd_wiki_check)
 
     return parser
 
