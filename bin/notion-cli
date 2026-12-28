@@ -3883,6 +3883,267 @@ def _is_archive_title(title: str) -> bool:
     return low == "archive" or low == "session archive" or "log archive" in low or low.startswith("📜")
 
 
+STALE_EXEMPT_PAGE_TYPES = frozenset({"session", "decision", "plan", "archive"})
+PAGE_TYPE_HEADER_RE = re.compile(r"\btype[*_`]*\s*:\s*([^·|\n\r]+)", re.IGNORECASE)
+PLAIN_TEXT_LINKABLE_BLOCK_TYPES = frozenset(
+    {"paragraph", "bulleted_list_item", "numbered_list_item", "to_do", "callout", "quote", "toggle"}
+)
+
+
+def _classify_page_type(title: str, blocks: list[dict], *, section: str = "") -> str:
+    """Classify a wiki page type from explicit header metadata, section, or title."""
+    t_str = (title or "").strip()
+    if _is_archive_title(t_str) or re.search(r"\barchiv(?:e|ed)\b", t_str, re.IGNORECASE):
+        return "archive"
+
+    for blk in blocks[:8]:
+        txt = _block_plain_text(blk)
+        m = PAGE_TYPE_HEADER_RE.search(txt)
+        if not m:
+            continue
+        val = re.sub(r"[*_`]+", "", m.group(1)).strip().casefold()
+        if not val:
+            continue
+        if re.search(r"\barchiv(?:e|ed)\b", val):
+            return "archive"
+        if re.search(r"\bsession\b", val):
+            return "session"
+        if re.search(r"\b(?:decision|adr)\b", val):
+            return "decision"
+        if re.search(r"\bplans?\b", val):
+            return "plan"
+        if re.search(r"\bconcept\b", val):
+            return "concept"
+        if re.search(r"\bcomponent\b", val):
+            return "component"
+        if re.search(r"\brunbook\b", val):
+            return "runbook"
+        return val
+
+    sec_low = (section or "").strip().casefold()
+    t_low = t_str.casefold()
+    if re.search(r"\barchiv(?:e|ed)\b", sec_low):
+        return "archive"
+    if re.search(r"\bsessions?\b", sec_low) or re.match(r"^(?:session\b|\d{4}-\d{2}-\d{2}\b)", t_low):
+        return "session"
+    if re.search(r"\b(?:decisions?|adrs?)\b", sec_low) or re.match(r"^(?:adr[-\s]?\d+|decision\b)", t_low):
+        return "decision"
+    if re.search(r"\bplans?\b", sec_low) or re.search(r"\bplans?\b", t_low):
+        return "plan"
+    if re.search(r"\bconcepts?\b", sec_low):
+        return "concept"
+    if re.search(r"\bcomponents?\b", sec_low):
+        return "component"
+    if re.search(r"\brunbooks?\b", sec_low):
+        return "runbook"
+    return ""
+
+
+def _title_match_pattern(title: str) -> re.Pattern | None:
+    t = (title or "").strip()
+    if not t:
+        return None
+    parts = t.split()
+    body = r"\s+".join(re.escape(p) for p in parts)
+    prefix = r"(?<!\w)" if re.match(r"\w", t[0]) else ""
+    suffix = r"(?!\w)" if re.match(r"\w", t[-1]) else ""
+    return re.compile(prefix + body + suffix, re.IGNORECASE)
+
+
+def _is_unlinked_text_span(span: dict) -> bool:
+    if not isinstance(span, dict) or span.get("type") != "text":
+        return False
+    if span.get("href"):
+        return False
+    if ((span.get("text") or {}).get("link") or {}).get("url"):
+        return False
+    return True
+
+
+def _rt_plain_text(rt_list: list) -> str:
+    parts = []
+    for sp in rt_list or []:
+        if not isinstance(sp, dict):
+            continue
+        if sp.get("type") == "text":
+            parts.append(str((sp.get("text") or {}).get("content", sp.get("plain_text", ""))))
+        else:
+            parts.append(str(sp.get("plain_text", "")))
+    return "".join(parts)
+
+
+def _rt_has_page_link(rt_list: list) -> bool:
+    for item in rt_list or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "mention" and (item.get("mention") or {}).get("type") == "page":
+            return True
+        href = item.get("href") or ((item.get("text") or {}).get("link") or {}).get("url") or ""
+        if href and ("notion.so/" in href or "notion.com/" in href or href.startswith("notion://")):
+            if not href.startswith("notion://db/") and not href.startswith("notion://user/"):
+                return True
+    return False
+
+
+def _replace_plain_title_in_rich_text(rt_list: list, title: str, page_id: str) -> list[dict] | None:
+    """Replace the first unlinked plain-text occurrence of title with a page mention."""
+    pat = _title_match_pattern(title)
+    if pat is None or not rt_list:
+        return None
+
+    spans = [s for s in rt_list if isinstance(s, dict)]
+    i = 0
+    while i < len(spans):
+        if not _is_unlinked_text_span(spans[i]):
+            i += 1
+            continue
+        run_start = i
+        while i < len(spans) and _is_unlinked_text_span(spans[i]):
+            i += 1
+        run_end = i
+        run_texts = [str((spans[k].get("text") or {}).get("content", spans[k].get("plain_text", ""))) for k in range(run_start, run_end)]
+        joined = "".join(run_texts)
+        m = pat.search(joined)
+        if not m:
+            continue
+
+        m_start, m_end = m.start(), m.end()
+        rebuilt: list[dict] = [_clean_rt_span_for_write(s) for s in spans[:run_start]]
+        mention_ann: dict = {}
+        mention_inserted = False
+        offset = 0
+        for idx_k, text_k in zip(range(run_start, run_end), run_texts):
+            seg_start = offset
+            seg_end = offset + len(text_k)
+            offset = seg_end
+            ann_k = _norm_annotations(spans[idx_k].get("annotations"))
+
+            if seg_end <= m_start or seg_start >= m_end:
+                rebuilt.append(_clean_rt_span_for_write(spans[idx_k]))
+                continue
+
+            if seg_start < m_start:
+                pre_txt = text_k[: m_start - seg_start]
+                pre_sp: dict = {"type": "text", "text": {"content": pre_txt}}
+                if ann_k:
+                    pre_sp["annotations"] = ann_k
+                rebuilt.append(pre_sp)
+
+            if not mention_inserted:
+                mention_ann = ann_k
+                m_sp: dict = {
+                    "type": "mention",
+                    "mention": {"type": "page", "page": {"id": normalize_id(page_id)}},
+                }
+                if mention_ann:
+                    m_sp["annotations"] = mention_ann
+                rebuilt.append(m_sp)
+                mention_inserted = True
+
+            if seg_end > m_end:
+                suf_txt = text_k[m_end - seg_start :]
+                suf_sp: dict = {"type": "text", "text": {"content": suf_txt}}
+                if ann_k:
+                    suf_sp["annotations"] = ann_k
+                rebuilt.append(suf_sp)
+
+        rebuilt.extend(_clean_rt_span_for_write(s) for s in spans[run_end:])
+        return _coalesce_write_rich_text(rebuilt, chunk_for_write=True)
+    return None
+
+
+def _find_plain_text_index_match(
+    idx_blocks: list[dict], title: str, page_id: str, *, preferred_section: str = ""
+) -> dict | None:
+    """Locate an existing plain-text occurrence of title in Index blocks (including table cells)."""
+    t_clean = (title or "").strip()
+    if not t_clean:
+        return None
+    t_low = t_clean.casefold()
+    pref_low = (preferred_section or "").strip().casefold()
+
+    candidates: list[tuple[tuple, dict]] = []
+    seq = 0
+
+    def _walk(blocks: list[dict], cur_section: str) -> str:
+        nonlocal seq
+        sec = cur_section
+        for blk in blocks:
+            btype = blk.get("type", "")
+            if btype in ("heading_1", "heading_2", "heading_3"):
+                sec = _block_plain_text(blk).strip()
+                kids = _block_children_list(blk)
+                if kids:
+                    _walk(kids, sec)
+                continue
+            in_pref = 0 if (pref_low and sec.casefold() == pref_low) else 1
+
+            if btype == "table":
+                has_hdr = bool((blk.get("table") or {}).get("has_column_header"))
+                rows = _block_children_list(blk)
+                start_row = 1 if has_hdr else 0
+                for row in rows[start_row:]:
+                    if row.get("type") != "table_row":
+                        continue
+                    cells = (row.get("table_row") or {}).get("cells") or []
+                    for c_idx, cell in enumerate(cells):
+                        new_cell = _replace_plain_title_in_rich_text(cell, t_clean, page_id)
+                        if new_cell is None:
+                            continue
+                        cell_plain = _rt_plain_text(cell).strip().casefold()
+                        exact = 0 if cell_plain == t_low else 1
+                        has_other = 1 if _rt_has_page_link(cell) else 0
+                        new_cells = [
+                            new_cell if j == c_idx else _coalesce_write_rich_text(c, chunk_for_write=True)
+                            for j, c in enumerate(cells)
+                        ]
+                        seq += 1
+                        candidates.append(
+                            (
+                                (in_pref, has_other, exact, 0, seq),
+                                {
+                                    "block": row,
+                                    "block_id": hex32(row.get("id", "")),
+                                    "btype": "table_row",
+                                    "payload": {"table_row": {"cells": new_cells}},
+                                },
+                            )
+                        )
+                continue
+
+            if btype in PLAIN_TEXT_LINKABLE_BLOCK_TYPES:
+                body = blk.get(btype) or {}
+                rt_list = body.get("rich_text") or []
+                new_rt = _replace_plain_title_in_rich_text(rt_list, t_clean, page_id)
+                if new_rt is not None:
+                    plain = _rt_plain_text(rt_list).lstrip("*-• \t").casefold()
+                    starts = 0 if plain.startswith(t_low) else 1
+                    has_other = 1 if _rt_has_page_link(rt_list) else 0
+                    seq += 1
+                    candidates.append(
+                        (
+                            (in_pref, has_other, starts, 1, seq),
+                            {
+                                "block": blk,
+                                "block_id": hex32(blk.get("id", "")),
+                                "btype": btype,
+                                "payload": {btype: {"rich_text": new_rt}},
+                            },
+                        )
+                    )
+
+            kids = _block_children_list(blk)
+            if kids and btype not in ("table", "child_page", "child_database"):
+                _walk(kids, sec)
+        return sec
+
+    _walk(idx_blocks, "")
+    if not candidates:
+        return None
+    candidates.sort(key=lambda pair: pair[0])
+    return candidates[0][1]
+
+
 def _extract_first_sentence(blocks: list[dict]) -> str:
     for blk in blocks:
         btype = blk.get("type", "")
@@ -4147,18 +4408,27 @@ def _assess_wiki_health(
 
     # 3. Navigation: missing Index lines + broken Index links + content page size + staleness + duplicate Current series
     expanded_idx = []
+    idx_section_by_id: dict[str, str] = {}
+    cur_idx_sec = ""
     for b in idx_scope:
+        if b.get("type") in ("heading_1", "heading_2", "heading_3"):
+            cur_idx_sec = _block_plain_text(b).strip()
         if b.get("type") == "table":
             bc = dict(b)
             bc["children"] = fetch_children(hex32(b["id"]), raise_on_error=True)
             expanded_idx.append(bc)
+            for pid in _extract_all_page_ids_from_blocks([bc]):
+                idx_section_by_id.setdefault(pid, cur_idx_sec)
         else:
             expanded_idx.append(b)
+            for pid in _extract_all_page_ids_from_blocks([b]):
+                idx_section_by_id.setdefault(pid, cur_idx_sec)
     linked_ids = set(_extract_all_page_ids_from_blocks(expanded_idx))
 
     landing_id = disc.get("landing_id") or wiki.get("landing_id", "")
     tracked_ids = linked_ids | (_collect_archived_linked_ids(landing_id, disc.get("landing_blocks")) if landing_id and not index_is_inline else set())
     child_pages = _collect_wiki_content_pages(landing_id, disc.get("landing_blocks")) if landing_id and not index_is_inline else []
+    folder_section_by_id = {cp["id"]: cp.get("section", "") for cp in child_pages}
     for cp in child_pages:
         if cp["id"] not in tracked_ids:
             issues.append(
@@ -4260,13 +4530,16 @@ def _assess_wiki_health(
                     "detail": f"Page '{title}' ({lid}) is {p_chars:,} chars (budget {b_page:,})",
                 }
             )
+        page_sec = folder_section_by_id.get(lid) or idx_section_by_id.get(lid, "")
+        page_type = _classify_page_type(title, p_blocks, section=page_sec)
         is_cur = _page_marked_current(p_blocks)
-        if is_cur and edited_dt and (now - edited_dt).days > b_days:
+        if is_cur and page_type not in STALE_EXEMPT_PAGE_TYPES and edited_dt and (now - edited_dt).days > b_days:
             issues.append(
                 {
                     "kind": "current_page_stale",
                     "severity": "level3",
                     "page_id": lid,
+                    "page_type": page_type or "unknown",
                     "detail": f"Page '{title}' ({lid}) marked Current but unedited for {(now - edited_dt).days} days (budget {b_days}d)",
                 }
             )
@@ -4675,7 +4948,22 @@ def _run_tidy_single_wiki(wiki: dict, *, dry_run: bool = False, resume_rec: dict
             if misplaced_entries:
                 actions.append("would reorder misplaced Log entries")
             if missing_pages:
-                actions.append(f"would add {len(missing_pages)} missing Index line(s)")
+                sim_idx = json.loads(json.dumps(idx_blocks))
+                sim_link = 0
+                sim_add = 0
+                for cp in missing_pages:
+                    m = _find_plain_text_index_match(
+                        sim_idx, cp["title"], cp["id"], preferred_section=cp.get("section", "")
+                    )
+                    if m:
+                        m["block"][m["btype"]].update(m["payload"][m["btype"]])
+                        sim_link += 1
+                    else:
+                        sim_add += 1
+                if sim_link:
+                    actions.append(f"would link {sim_link} existing plain-text Index entry(ies)")
+                if sim_add:
+                    actions.append(f"would add {sim_add} missing Index line(s)")
             if excess_sessions:
                 actions.append(f"would move {len(excess_sessions)} older session line(s) to Session archive")
             if scattered_archive_blocks:
@@ -4939,10 +5227,29 @@ def _run_tidy_single_wiki(wiki: dict, *, dry_run: bool = False, resume_rec: dict
             if moved_count:
                 actions.append(f"reordered {moved_count} misplaced Log entry(ies)")
 
-        # Repair 3: Add missing Index lines for content pages (never truncate inside notion:// link)
+        # Repair 3: Link existing plain-text titles in Index (table cells included) or add missing Index lines
         if missing_pages and index_id and not index_is_inline:
-            cur_idx = fetch_children(index_id, raise_on_error=True)
+            linked_existing = 0
+            added_missing = 0
+            cur_idx = None
             for cp in missing_pages:
+                match = _find_plain_text_index_match(
+                    idx_blocks, cp["title"], cp["id"], preferred_section=cp.get("section", "")
+                )
+                if match and match.get("block_id"):
+                    updated_blk = api_request(
+                        "PATCH", f"/blocks/{match['block_id']}", match["payload"], raise_on_error=True
+                    )
+                    btype_m = match["btype"]
+                    match["block"][btype_m] = (
+                        updated_blk.get(btype_m) if isinstance(updated_blk, dict) and updated_blk.get(btype_m) else match["payload"][btype_m]
+                    )
+                    live_mutated = True
+                    linked_existing += 1
+                    continue
+
+                if cur_idx is None:
+                    cur_idx = fetch_children(index_id, raise_on_error=True)
                 try:
                     p_blocks = fetch_children(cp["id"], raise_on_error=True)
                     summary = _extract_first_sentence(p_blocks)
@@ -4971,8 +5278,12 @@ def _run_tidy_single_wiki(wiki: dict, *, dry_run: bool = False, resume_rec: dict
                     payload["after"] = anchor
                 api_request("PATCH", f"/blocks/{index_id}/children", payload, raise_on_error=True)
                 live_mutated = True
+                added_missing += 1
                 cur_idx = fetch_children(index_id, raise_on_error=True)
-            actions.append(f"added {len(missing_pages)} missing Index line(s)")
+            if linked_existing:
+                actions.append(f"linked {linked_existing} existing plain-text Index entry(ies)")
+            if added_missing:
+                actions.append(f"added {added_missing} missing Index line(s)")
 
         # Repair 4: Move older session lines (>10) from Index to "Session archive"
         if excess_sessions and index_id and landing_id and not index_is_inline:
