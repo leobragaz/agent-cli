@@ -1,32 +1,67 @@
 # agent-cli
 
-Personal collection of zero-MCP, dependency-light CLI tools built for AI coding agents (`agy`, `claude`, `hermes`) and software-factory supervisors (`Comb`).
+> Install tools from github.com/leobragaz/agent-cli. Follow AGENTS.md.
+
+Give that sentence to your coding agent to run the guided install.
+
+Personal collection of zero-MCP, dependency-light CLI tools built for AI coding agents (`claude`, `agy`, `hermes`, `codex`) and software-factory supervisors (`Comb`).
 
 ## Design Principles
 
 1. **Zero MCP Overhead (`$0` Schema Tax):** Every external service integration runs as a fast, deterministic CLI (`<2 s`) rather than a stateful MCP server injecting thousands of tool-schema tokens into every LLM turn.
-2. **Stdlib-First / Self-Contained Executables:** Executables in `bin/` run directly on stock macOS / Linux Python 3 (`#!/usr/bin/env python3`) without fragile virtualenv activation or background daemons.
+2. **Stdlib-First / Self-Contained Packages:** Tools run directly on stock macOS / Linux Python 3.9+ (`#!/usr/bin/env python3`) with zero external dependencies and no virtualenv activation.
 3. **Keychain-First, Zero Secret Leaks:** Credentials resolve in-process (explicit env var → path pointer env var → macOS Keychain → scoped local `.env` fallback). Commands such as `auth-check` verify connectivity and report the credential source label without ever printing secret values or requiring shell `source .env`.
 4. **Verified Writes:** State-mutating subcommands read back the remote resource before exiting `0`, auto-chunking payloads that exceed upstream API limits.
 
 ## Tool Catalog
 
-| CLI | Path | Purpose | Docs |
+| CLI | Launcher / Package | Purpose | Docs |
 | :--- | :--- | :--- | :--- |
-| `notion-cli` | `bin/notion-cli` | Unified Notion API client for wikis, tasks, sprints, surgical block edits, and read-back-verified status/comment transitions | [docs/notion-cli.md](docs/notion-cli.md) |
+| `notion-cli` | `bin/notion-cli` (`src/notion_cli/`) | Unified Notion API client for wikis, tasks, sprints, surgical block edits, and read-back-verified status/comment transitions | [docs/notion-cli.md](docs/notion-cli.md) |
 
 ## Quick Install
+
+### With an AI agent
+
+Tell your agent:
+
+```text
+Install tools from github.com/leobragaz/agent-cli. Follow AGENTS.md.
+```
+
+### From a terminal
 
 ```bash
 git clone https://github.com/leobragaz/agent-cli.git ~/Repositories/agent-cli
 cd ~/Repositories/agent-cli
-./install.sh            # atomic 0755 copy of bin/* -> ~/.local/bin/
-# or: ./install.sh --link   # symlink ~/.local/bin/<tool> -> ~/Repositories/agent-cli/bin/<tool>
-# optional: also install the portable wiki agent skill into your agent's skills directory
-./install.sh --skills-dir ~/.agents/skills
+./install.sh                                          # interactive menu in a terminal
+./install.sh --plan --json                            # inspect tools, detected agents, and choices
+./install.sh --tools notion-cli --agents claude,agy   # non-interactive install + agent wiring
+./install.sh --status                                 # check installed versions and wired agents
+./install.sh --update                                 # update already-installed tools
+./install.sh --rollback notion-cli                    # roll back to the previous version
+./install.sh --remove notion-cli                      # remove CLI, managed skills, and marked blocks
 ```
 
-Ensure `~/.local/bin` is on your `PATH`, then configure your Notion integration token and verify connectivity:
+Legacy flags remain supported:
+
+```bash
+./install.sh --check                          # validate manifests, syntax, and --help
+./install.sh --dest ~/.local/bin --copy       # atomic versioned install (default)
+./install.sh --dest ~/.local/bin --link       # symlink ~/.local/bin/<tool> -> repo
+./install.sh --skills-dir ~/.agents/skills    # copy bundled skills into a target folder
+```
+
+Versioned installs store compiled bytecode under `~/.local/share/agent-cli/<tool>/<version>/`, replace `~/.local/bin/<tool>` atomically, keep the previous version for rollback, and track file hashes in `~/.local/share/agent-cli/installed.json`. Externally managed or locally modified skills are never overwritten.
+
+Agent paths live in one data file ([installer/agents.json](installer/agents.json)):
+- `claude`: `~/.claude/skills`, `~/.claude/CLAUDE.md`
+- `agy`: `~/.gemini/config/skills`, `~/.gemini/config/rules/agent-cli.md`
+- `hermes` and `hermes:<profile>`: `~/.hermes/skills` / `~/.hermes/SOUL.md` (and per profile under `~/.hermes/profiles/<name>/`)
+- `codex`: `~/.codex/skills`, `~/.codex/AGENTS.md`
+- `custom:<dir>`: `<dir>/skills`, `<dir>/AGENTS.md`
+
+Ensure `~/.local/bin` is on your `PATH`, then configure your Notion integration token in your own terminal and verify connectivity:
 
 ```bash
 # macOS Keychain:
@@ -79,11 +114,12 @@ See [docs/notion-cli.md](docs/notion-cli.md) for the full command reference and 
 
 ## Testing & Adding New Tools
 
-Every new tool added to this repository follows three conventions:
+Every new tool added to this repository follows four conventions (and needs no installer change):
 
-1. Executable in `bin/<service>-cli` (`chmod 755`, `--help` and `--json` support, `auth-check` subcommand that never prints secrets).
-2. Usage reference in `docs/<service>-cli.md`.
-3. Offline `$0` unit tests in `tests/test_<service>_cli.py`.
+1. Manifest in `tools/<service>-cli/tool.json` (`id`, `summary`, `version`, `bin`, `files`, `skills`, `docs`, `required_python`, `setup_steps`, `check_command`).
+2. Executable launcher in `bin/<service>-cli` (`chmod 755`, `--help` and `--json` support, `auth-check` subcommand that never prints secrets) and package code under `src/<service>_cli/`.
+3. Usage reference in `docs/<service>-cli.md`.
+4. Offline `$0` unit tests in `tests/test_<service>_cli.py`.
 
 Run all checks locally:
 
