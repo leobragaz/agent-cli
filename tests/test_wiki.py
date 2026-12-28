@@ -1,10 +1,9 @@
 import contextlib
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
 import re
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,13 +11,11 @@ from unittest import mock
 
 
 def load_notion_cli():
-    script_path = Path(__file__).resolve().parents[1] / "bin" / "notion-cli"
-    loader = importlib.machinery.SourceFileLoader("notion_cli", str(script_path))
-    spec = importlib.util.spec_from_loader("notion_cli", loader)
-    module = importlib.util.module_from_spec(spec)
-    assert spec and spec.loader
-    spec.loader.exec_module(module)
-    return module
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+    import notion_cli
+    return notion_cli
 
 
 nc = load_notion_cli()
@@ -408,7 +405,7 @@ def run_cli(fake: FakeNotion, argv: list[str], *, env: dict | None = None, stdin
     err = io.StringIO()
     code = 0
     patch_env = env or {}
-    with mock.patch.object(nc, "api_request", side_effect=fake.request):
+    with mock.patch.object(nc.api, "api_request", side_effect=fake.request):
         with mock.patch.dict(os.environ, patch_env, clear=False):
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 old_stdin = None
@@ -538,7 +535,7 @@ class TestStep1WikiCommands(unittest.TestCase):
         hermes_env.write_text("NOTION_TOKEN=ntn_from_hermes\n", encoding="utf-8")
 
         with mock.patch.dict(os.environ, {"HOME": str(self.home)}, clear=True):
-            with mock.patch.object(nc.subprocess, "run", side_effect=FileNotFoundError):
+            with mock.patch.object(nc.api.subprocess, "run", side_effect=FileNotFoundError):
                 tok, src = nc.resolve_token_with_source()
         self.assertEqual(tok, "ntn_from_config_env")
         self.assertIn(".config/notion-cli/env", src)
@@ -1137,7 +1134,7 @@ class TestStep2HealthTidyAndMaintenance(unittest.TestCase):
                 return cnt, "0" * 64
             return cnt, sha
 
-        with mock.patch.object(nc, "canonical_blocks_digest", side_effect=bad_digest):
+        with mock.patch.object(nc.wiki.tidy, "canonical_blocks_digest", side_effect=bad_digest):
             code, out, err = run_cli(self.fake, ["wiki", "tidy", "Alpha Wiki"], env=self.env)
         self.assertEqual(code, 6)
         combined = out + err
@@ -1190,7 +1187,7 @@ class TestStep2HealthTidyAndMaintenance(unittest.TestCase):
                     raise nc.NotionAPIError(503, method, path, "service unavailable")
             return orig_req(method, path, body, **kw)
 
-        with mock.patch.object(nc, "TIDY_RETRY_WAIT_SECONDS", 0):
+        with mock.patch.object(nc.wiki.tidy, "TIDY_RETRY_WAIT_SECONDS", 0):
             with mock.patch.object(self.fake, "request", side_effect=crash_mid_delete):
                 code1, out1, err1 = run_cli(self.fake, ["wiki", "tidy", "Alpha Wiki"], env=self.env)
 
@@ -1256,7 +1253,7 @@ class TestStep2HealthTidyAndMaintenance(unittest.TestCase):
         child_times = nc._snapshot_child_edited_times(snap_tree)
         # Edit child timestamp without touching parent timestamp
         self.fake.blocks["33000000000000000000000000000021"]["last_edited_time"] = "2026-12-28T23:59:59.000Z"
-        with mock.patch.object(nc, "api_request", side_effect=self.fake.request):
+        with mock.patch.object(nc.api, "api_request", side_effect=self.fake.request):
             st = nc._safe_delete_block("33000000000000000000000000000020", "2026-12-20T10:00:00.000Z", child_edited_times=child_times)
         self.assertEqual(st, "skipped_modified")
         self.assertFalse(self.fake.blocks["33000000000000000000000000000020"]["archived"])
@@ -1285,7 +1282,7 @@ class TestStep2HealthTidyAndMaintenance(unittest.TestCase):
         def all_down(method, path, body=None, **kw):
             raise nc.NotionAPIError(None, method, path, "offline", is_network=True)
 
-        with mock.patch.object(nc, "TIDY_RETRY_WAIT_SECONDS", 0):
+        with mock.patch.object(nc.wiki.tidy, "TIDY_RETRY_WAIT_SECONDS", 0):
             with mock.patch.object(self.fake, "request", side_effect=all_down):
                 c_down, _, _ = run_cli(self.fake, ["wiki", "tidy", "--all"], env=self.env)
         self.assertEqual(c_down, 6)
@@ -1327,7 +1324,7 @@ class TestStep2HealthTidyAndMaintenance(unittest.TestCase):
         trashed_arc = self.fake.add_page("33000000000000000000000000000500", "Log Archive — Trashed", archived=True, blocks=[
             make_block("33000000000000000000000000000501", "heading_2", "2026-12-01 — Old"),
         ])
-        with mock.patch.object(nc, "api_request", side_effect=self.fake.request):
+        with mock.patch.object(nc.api, "api_request", side_effect=self.fake.request):
             with self.assertRaises(nc.TidyVerifyError):
                 nc._resume_verified_archive_trim({"log_id": self.ids["alpha_log"]}, nc.DEFAULT_WIKI_RULES, trashed_arc)
 
@@ -1403,7 +1400,7 @@ class TestStep2HealthTidyAndMaintenance(unittest.TestCase):
     def test_wiki_tidy_all_one_fails_others_succeed_exit_6_and_inline_untouched(self):
         # Alpha Wiki fails on GET children; alpha Wiki and Inline Co succeed
         self.fake.fail_rules[("GET", f"/blocks/{self.ids['alpha_log']}/children")] = [502, 502]
-        with mock.patch.object(nc, "TIDY_RETRY_WAIT_SECONDS", 0):
+        with mock.patch.object(nc.wiki.tidy, "TIDY_RETRY_WAIT_SECONDS", 0):
             code, out, err = run_cli(self.fake, ["wiki", "tidy", "--all"], env=self.env)
         self.assertEqual(code, 6)
         combined = out + err
@@ -1420,7 +1417,7 @@ class TestStep2HealthTidyAndMaintenance(unittest.TestCase):
         def all_down(method, path, body=None, **kw):
             raise nc.NotionAPIError(None, method, path, "connection refused", is_network=True)
 
-        with mock.patch.object(nc, "TIDY_RETRY_WAIT_SECONDS", 0):
+        with mock.patch.object(nc.wiki.tidy, "TIDY_RETRY_WAIT_SECONDS", 0):
             with mock.patch.object(self.fake, "request", side_effect=all_down):
                 c1, o1, e1 = run_cli(self.fake, ["wiki", "tidy", "--all"], env=self.env)
         self.assertEqual(c1, 6)
@@ -1527,7 +1524,7 @@ class TestStep2HealthTidyAndMaintenance(unittest.TestCase):
             return orig_req(method, path, body, **kw)
 
         sleep_calls = []
-        with mock.patch.object(nc.time, "sleep", side_effect=lambda s: sleep_calls.append(s)):
+        with mock.patch.object(nc.wiki.tidy.time, "sleep", side_effect=lambda s: sleep_calls.append(s)):
             with mock.patch.object(self.fake, "request", side_effect=crash_mid_delete):
                 c1, _, _ = run_cli(self.fake, ["wiki", "tidy", "Alpha Wiki"], env=self.env)
         self.assertEqual(c1, 6)

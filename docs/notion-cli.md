@@ -1,6 +1,6 @@
 # `notion-cli` Reference
 
-`bin/notion-cli` is a zero-dependency Python 3 CLI for Notion pages, databases, blocks, properties, and verified comments.
+`bin/notion-cli` (backed by the `src/notion_cli/` package) is a zero-dependency Python 3.9+ CLI for Notion pages, databases, blocks, properties, and verified comments.
 
 ## Credential Resolution Order
 
