@@ -3939,6 +3939,28 @@ def _collect_wiki_content_pages(landing_id: str, landing_blocks: list[dict] | No
     return pages
 
 
+def _collect_archived_linked_ids(landing_id: str, landing_blocks: list[dict] | None) -> set[str]:
+    """Collect page IDs already tracked on Session archive or Archive hub pages."""
+    if not landing_id:
+        return set()
+    top_blocks = landing_blocks if landing_blocks is not None else fetch_children(landing_id, raise_on_error=True)
+    tracked: set[str] = set()
+    for blk in top_blocks:
+        if blk.get("type") != "child_page":
+            continue
+        title = (blk.get("child_page") or {}).get("title", "").strip().casefold()
+        if title in ("session archive", "archive"):
+            cid = hex32(blk.get("id", ""))
+            if not cid:
+                continue
+            try:
+                arc_blocks = _fetch_blocks_tree(cid, raise_on_error=True)
+            except NotionAPIError:
+                continue
+            tracked.update(_extract_all_page_ids_from_blocks(arc_blocks))
+    return tracked
+
+
 def _series_key(title: str) -> str | None:
     if not VERSION_SERIES_RE.search(title or ""):
         return None
@@ -4135,9 +4157,10 @@ def _assess_wiki_health(
     linked_ids = set(_extract_all_page_ids_from_blocks(expanded_idx))
 
     landing_id = disc.get("landing_id") or wiki.get("landing_id", "")
+    tracked_ids = linked_ids | (_collect_archived_linked_ids(landing_id, disc.get("landing_blocks")) if landing_id and not index_is_inline else set())
     child_pages = _collect_wiki_content_pages(landing_id, disc.get("landing_blocks")) if landing_id and not index_is_inline else []
     for cp in child_pages:
-        if cp["id"] not in linked_ids:
+        if cp["id"] not in tracked_ids:
             issues.append(
                 {
                     "kind": "missing_index_line",
@@ -4176,6 +4199,29 @@ def _assess_wiki_health(
         try:
             pg = api_request("GET", f"/pages/{lid}", raise_on_error=True)
         except NotionAPIError as exc:
+            if exc.status == 400 and "is a database" in (exc.message or "").lower():
+                try:
+                    db = api_request("GET", f"/databases/{lid}", raise_on_error=True)
+                except NotionAPIError as db_exc:
+                    issues.append(
+                        {
+                            "kind": "broken_index_link",
+                            "severity": "level2",
+                            "page_id": lid,
+                            "detail": f"Index link {lid} failed to open as database: {db_exc.message}",
+                        }
+                    )
+                    continue
+                if db.get("archived"):
+                    issues.append(
+                        {
+                            "kind": "broken_index_link",
+                            "severity": "level2",
+                            "page_id": lid,
+                            "detail": f"Index database link {lid} is archived/trashed",
+                        }
+                    )
+                continue
             issues.append(
                 {
                     "kind": "broken_index_link",
@@ -4566,10 +4612,11 @@ def _run_tidy_single_wiki(wiki: dict, *, dry_run: bool = False, resume_rec: dict
         # Index inspection (missing lines, >10 sessions by date, scattered archive links)
         idx_blocks = _fetch_blocks_tree(index_id, raise_on_error=True) if (index_id and not index_is_inline) else []
         linked_ids = set(_extract_all_page_ids_from_blocks(idx_blocks)) if idx_blocks else set()
+        tracked_ids = linked_ids | (_collect_archived_linked_ids(landing_id, disc.get("landing_blocks")) if landing_id and not index_is_inline else set())
         missing_pages: list[dict] = []
         if landing_id and not index_is_inline:
             for cp in _collect_wiki_content_pages(landing_id, disc.get("landing_blocks")):
-                if cp["id"] not in linked_ids:
+                if cp["id"] not in tracked_ids:
                     missing_pages.append(cp)
 
         sess_heading_id, sess_items = _get_sessions_items(idx_blocks) if idx_blocks else (None, [])
@@ -4932,22 +4979,31 @@ def _run_tidy_single_wiki(wiki: dict, *, dry_run: bool = False, resume_rec: dict
             sess_arc_id = _ensure_child_hub_page(landing_id, "Session archive", "Older session records moved from Index.\n")
             copiable_sess = [b for b in excess_sessions if _is_copiable_block(b)]
             if copiable_sess:
-                src_cnt, src_sha = canonical_blocks_digest(copiable_sess)
-                stripped_s = [strip_block_for_copy(b) for b in copiable_sess]
-                existing_s_ids = {hex32(b["id"]) for b in fetch_children(sess_arc_id, raise_on_error=True) if b.get("id")}
-                created_s = _append_blocks_deep(sess_arc_id, stripped_s, existing_sibling_ids=existing_s_ids, raise_on_error=True)
-                rb_s_all = _fetch_blocks_tree(sess_arc_id, raise_on_error=True)
-                rb_s_map = {hex32(b["id"]): b for b in rb_s_all}
-                rb_s_new = [rb_s_map[nid] for nid in created_s if nid in rb_s_map]
-                new_cnt, new_sha = canonical_blocks_digest(rb_s_new)
-                if new_cnt != src_cnt or new_sha != src_sha:
-                    for nid in created_s:
-                        if nid not in existing_s_ids:
-                            try:
-                                api_request("DELETE", f"/blocks/{nid}", raise_on_error=True)
-                            except Exception:
-                                pass
-                    raise TidyVerifyError("Session archive verification mismatch")
+                existing_arc_blocks = _fetch_blocks_tree(sess_arc_id, raise_on_error=True)
+                existing_s_ids = {hex32(b["id"]) for b in existing_arc_blocks if b.get("id")}
+                already_archived_targets = set(_extract_all_page_ids_from_blocks(existing_arc_blocks))
+                to_append_sess = []
+                for b in copiable_sess:
+                    b_targets = _extract_all_page_ids_from_blocks([b])
+                    if b_targets and all(t in already_archived_targets for t in b_targets):
+                        continue
+                    to_append_sess.append(b)
+                if to_append_sess:
+                    src_cnt, src_sha = canonical_blocks_digest(to_append_sess)
+                    stripped_s = [strip_block_for_copy(b) for b in to_append_sess]
+                    created_s = _append_blocks_deep(sess_arc_id, stripped_s, existing_sibling_ids=existing_s_ids, raise_on_error=True)
+                    rb_s_all = _fetch_blocks_tree(sess_arc_id, raise_on_error=True)
+                    rb_s_map = {hex32(b["id"]): b for b in rb_s_all}
+                    rb_s_new = [rb_s_map[nid] for nid in created_s if nid in rb_s_map]
+                    new_cnt, new_sha = canonical_blocks_digest(rb_s_new)
+                    if new_cnt != src_cnt or new_sha != src_sha:
+                        for nid in created_s:
+                            if nid not in existing_s_ids:
+                                try:
+                                    api_request("DELETE", f"/blocks/{nid}", raise_on_error=True)
+                                except Exception:
+                                    pass
+                        raise TidyVerifyError("Session archive verification mismatch")
                 for b in copiable_sess:
                     st = _safe_delete_block(
                         b["id"],

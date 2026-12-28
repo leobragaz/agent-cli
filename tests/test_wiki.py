@@ -101,6 +101,7 @@ class FakeNotion:
 
     def __init__(self):
         self.pages = {}
+        self.databases = {}
         self.children = {}  # parent_id_hex -> list[block]
         self.blocks = {}  # block_id_hex -> block
         self.calls = []  # list[(method, path, body)]
@@ -232,11 +233,23 @@ class FakeNotion:
 
         if method == "GET" and clean_path.startswith("/pages/"):
             pid = nc.hex32(clean_path[len("/pages/"):])
+            if pid in self.databases:
+                if raise_on_error:
+                    raise nc.NotionAPIError(400, method, path, f"Provided ID {pid} is a database, not a page.")
+                raise SystemExit(1)
             if pid not in self.pages:
                 if raise_on_error:
                     raise nc.NotionAPIError(404, method, path, "Page not found")
                 raise SystemExit(1)
             return json.loads(json.dumps(self.pages[pid]))
+
+        if method == "GET" and clean_path.startswith("/databases/"):
+            did = nc.hex32(clean_path[len("/databases/"):])
+            if did not in self.databases:
+                if raise_on_error:
+                    raise nc.NotionAPIError(404, method, path, "Database not found")
+                raise SystemExit(1)
+            return json.loads(json.dumps(self.databases[did]))
 
         if method == "PATCH" and clean_path.startswith("/pages/"):
             pid = nc.hex32(clean_path[len("/pages/"):])
@@ -1314,6 +1327,50 @@ class TestStep2HealthTidyAndMaintenance(unittest.TestCase):
         st_h = json.loads((self.home / ".config/notion-cli/tidy-state.json").read_text(encoding="utf-8"))
         self.assertTrue(st_h.get("last_full_check"))
 
+    def test_session_archive_idempotent_with_sessions_folder_and_live_db_link(self):
+        # Create a real Sessions folder with 13 child pages, all linked in Index
+        sess_folder = self.fake.add_page("34000000000000000000000000000001", "Sessions", parent_id=self.ids["alpha_land"])
+        self.fake._register_block(self.ids["alpha_land"], make_block(sess_folder, "child_page", "Sessions"))
+        self.fake._register_block(self.ids["alpha_index"], make_block("34000000000000000000000000000010", "heading_2", "Sessions"))
+        for idx in range(13):
+            spid = f"3400000000000000000000000001{idx:04d}"
+            stitle = f"2026-12-{28 - idx:02d} — Session {idx}"
+            self.fake.add_page(spid, stitle, parent_id=sess_folder, blocks=[
+                make_block(f"3400000000000000000000000002{idx:04d}", "paragraph", f"Body for session {idx}."),
+            ])
+            self.fake._register_block(sess_folder, make_block(spid, "child_page", stitle))
+            self.fake._register_block(
+                self.ids["alpha_index"],
+                make_block(f"3400000000000000000000000003{idx:04d}", "bulleted_list_item", rich_text=[rt(stitle, mention_page=spid)]),
+            )
+        # Also link a live Notion database from Index
+        db_id = "34000000000000000000000000009999"
+        self.fake.databases[db_id] = {"object": "database", "id": db_id, "archived": False}
+        self.fake._register_block(
+            self.ids["alpha_index"],
+            make_block("34000000000000000000000000009998", "bulleted_list_item", rich_text=[rt("Tasks DB", mention_page=db_id)]),
+        )
+
+        # Pass 1 moves 3 oldest sessions to Session archive
+        c1, o1, e1 = run_cli(self.fake, ["wiki", "tidy", "Alpha Wiki"], env=self.env)
+        self.assertEqual(c1, 0, o1 + e1)
+        self.assertIn("moved 3 older session line(s)", o1)
+
+        # Pass 2 MUST be 100% clean (0 missing pages, 0 mutations, 0 duplicates in Session archive)
+        self.fake.calls.clear()
+        c2, o2, e2 = run_cli(self.fake, ["wiki", "tidy", "Alpha Wiki"], env=self.env)
+        self.assertEqual(c2, 0, o2 + e2)
+        self.assertIn("[CLEAN]", o2)
+        self.assertEqual([m for m, _, _ in self.fake.calls if m in ("POST", "PATCH", "DELETE")], [])
+
+        # Health must report 0 missing_index_line and 0 broken_index_link (live DB allowed!)
+        ch, oh, eh = run_cli(self.fake, ["wiki", "health", "Alpha Wiki", "--json"], env=self.env)
+        self.assertEqual(ch, 0, oh + eh)
+        rep = json.loads(oh)["wikis"][0]
+        kinds = [i["kind"] for i in rep["issues"]]
+        self.assertNotIn("missing_index_line", kinds)
+        self.assertNotIn("broken_index_link", kinds)
+
     def test_wiki_tidy_all_one_fails_others_succeed_exit_6_and_inline_untouched(self):
         # Alpha Wiki fails on GET children; alpha Wiki and Inline Co succeed
         self.fake.fail_rules[("GET", f"/blocks/{self.ids['alpha_log']}/children")] = [502, 502]
@@ -1597,6 +1654,50 @@ class TestStep2HealthTidyAndMaintenance(unittest.TestCase):
         self.assertEqual(c_h, 0)
         st_h = json.loads((self.home / ".config/notion-cli/tidy-state.json").read_text(encoding="utf-8"))
         self.assertTrue(st_h.get("last_full_check"))
+
+    def test_session_archive_idempotent_with_sessions_folder_and_live_db_link(self):
+        # Create a real Sessions folder with 13 child pages, all linked in Index
+        sess_folder = self.fake.add_page("34000000000000000000000000000001", "Sessions", parent_id=self.ids["alpha_land"])
+        self.fake._register_block(self.ids["alpha_land"], make_block(sess_folder, "child_page", "Sessions"))
+        self.fake._register_block(self.ids["alpha_index"], make_block("34000000000000000000000000000010", "heading_2", "Sessions"))
+        for idx in range(13):
+            spid = f"3400000000000000000000000001{idx:04d}"
+            stitle = f"2026-12-{28 - idx:02d} — Session {idx}"
+            self.fake.add_page(spid, stitle, parent_id=sess_folder, blocks=[
+                make_block(f"3400000000000000000000000002{idx:04d}", "paragraph", f"Body for session {idx}."),
+            ])
+            self.fake._register_block(sess_folder, make_block(spid, "child_page", stitle))
+            self.fake._register_block(
+                self.ids["alpha_index"],
+                make_block(f"3400000000000000000000000003{idx:04d}", "bulleted_list_item", rich_text=[rt(stitle, mention_page=spid)]),
+            )
+        # Also link a live Notion database from Index
+        db_id = "34000000000000000000000000009999"
+        self.fake.databases[db_id] = {"object": "database", "id": db_id, "archived": False}
+        self.fake._register_block(
+            self.ids["alpha_index"],
+            make_block("34000000000000000000000000009998", "bulleted_list_item", rich_text=[rt("Tasks DB", mention_page=db_id)]),
+        )
+
+        # Pass 1 moves 3 oldest sessions to Session archive
+        c1, o1, e1 = run_cli(self.fake, ["wiki", "tidy", "Alpha Wiki"], env=self.env)
+        self.assertEqual(c1, 0, o1 + e1)
+        self.assertIn("moved 3 older session line(s)", o1)
+
+        # Pass 2 MUST be 100% clean (0 missing pages, 0 mutations, 0 duplicates in Session archive)
+        self.fake.calls.clear()
+        c2, o2, e2 = run_cli(self.fake, ["wiki", "tidy", "Alpha Wiki"], env=self.env)
+        self.assertEqual(c2, 0, o2 + e2)
+        self.assertIn("[CLEAN]", o2)
+        self.assertEqual([m for m, _, _ in self.fake.calls if m in ("POST", "PATCH", "DELETE")], [])
+
+        # Health must report 0 missing_index_line and 0 broken_index_link (live DB allowed!)
+        ch, oh, eh = run_cli(self.fake, ["wiki", "health", "Alpha Wiki", "--json"], env=self.env)
+        self.assertEqual(ch, 0, oh + eh)
+        rep = json.loads(oh)["wikis"][0]
+        kinds = [i["kind"] for i in rep["issues"]]
+        self.assertNotIn("missing_index_line", kinds)
+        self.assertNotIn("broken_index_link", kinds)
 
 
 class TestStep3WikiSkillAndInstaller(unittest.TestCase):
