@@ -289,6 +289,20 @@ class FakeNotion:
                 if raise_on_error:
                     raise nc.NotionAPIError(404, method, path, "Block not found")
                 raise SystemExit(1)
+            # Enforce Notion's 2,000-char rich_text text span limit on writes
+            def _check_spans(blks):
+                for blk in blks:
+                    bt = blk.get("type", "")
+                    bd = blk.get(bt) or {}
+                    if isinstance(bd, dict):
+                        for sp in bd.get("rich_text", []):
+                            if sp.get("type") == "text" and len((sp.get("text") or {}).get("content", "")) > 2000:
+                                if raise_on_error:
+                                    raise nc.NotionAPIError(400, method, path, "rich_text.text.content exceeds 2000 chars")
+                                raise SystemExit(1)
+                        if bd.get("children"):
+                            _check_spans(bd["children"])
+            _check_spans(body.get("children", []))
             pos = (body.get("position") or {}).get("type")
             after = body.get("after")
             added = []
@@ -306,7 +320,15 @@ class FakeNotion:
                     # Simulate write disappearing before read-back
                     self.children[bid].remove(b)
                 added.append(b)
-            return {"object": "list", "results": json.loads(json.dumps(added))}
+            # Mimic real Notion API: PATCH with `after` or `position: start` returns
+            # the newly added blocks PLUS subsequent pre-existing sibling blocks (up to 100).
+            if (pos == "start" or after) and added and not self.read_back_corrupt:
+                all_cur = [x for x in self.children.get(bid, []) if not x.get("archived")]
+                first_new_idx = next((i for i, x in enumerate(all_cur) if x["id"] == added[0]["id"]), 0)
+                returned = all_cur[first_new_idx : first_new_idx + 100]
+            else:
+                returned = added
+            return {"object": "list", "results": json.loads(json.dumps(returned))}
 
         if method == "GET" and clean_path.startswith("/blocks/"):
             bid = nc.hex32(clean_path[len("/blocks/"):])
@@ -767,6 +789,10 @@ class TestStep1WikiCommands(unittest.TestCase):
         self.assertIn("Corrupt", e_rb)
 
     def test_wiki_init_home_and_init_no_duplicates_and_failure_report(self):
+        # Verify ```text fences map to Notion's valid "plain text" language
+        code_blks = nc.md_to_blocks("```text\nwiki-rules: 1\n```\n")
+        self.assertEqual(code_blks[0]["code"]["language"], "plain text")
+
         fresh_parent = self.fake.add_page("85000000000000000000000000000001", "Clean Parent")
         c1, o1, _ = run_cli(self.fake, ["wiki", "init-home", fresh_parent], env=self.env)
         self.assertEqual(c1, 0, o1)
@@ -873,6 +899,705 @@ class TestStep1WikiCommands(unittest.TestCase):
         self.assertIn("2026-12-20 — Initial note", out)
         self.assertIn("retired", out.lower())
         self.assertEqual([p for _, p, _ in self.fake.calls if self.ids["retired_log"] in p], [])
+
+
+class TestStep2HealthTidyAndMaintenance(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.home = Path(self.td.name)
+        self.env = {"HOME": str(self.home)}
+        self.fake, self.ids = build_sample_workspace()
+        self._write_config({
+            "registry": self.ids["registry"],
+            "extra": [],
+            "approvers": ["11111111111111111111111111111188"],
+        })
+
+    def _write_config(self, cfg):
+        p = self.home / ".config" / "notion-cli" / "wiki.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(cfg), encoding="utf-8")
+
+    def _populate_same_month_over_budget_log(self, log_id, entry_count=12, chars_per_entry=3200):
+        """Fill a Log with entries all in December 2026 exceeding 30,000 chars."""
+        self.fake.children[log_id] = []
+        self.fake._register_block(log_id, make_block("31000000000000000000000000000001", "paragraph", "Chronological log."))
+        for idx in range(entry_count):
+            day = 28 - idx
+            h_id = f"31000000000000000000000000{idx:04d}01"
+            sub_id = f"31000000000000000000000000{idx:04d}02"
+            b_id = f"31000000000000000000000000{idx:04d}03"
+            self.fake._register_block(log_id, make_block(h_id, "heading_2", f"2026-12-{day:02d} — December Entry {idx}"))
+            # Undated sub-heading inside the entry (must stay with entry!)
+            self.fake._register_block(log_id, make_block(sub_id, "heading_3", f"Details {idx}"))
+            self.fake._register_block(log_id, make_block(b_id, "bulleted_list_item", f"Payload {idx}: " + ("x" * chars_per_entry)))
+        # Add a child_page block at the bottom that cannot be copied and must stay live
+        self.fake._register_block(log_id, make_block("31000000000000000000000000009999", "child_page", "Legacy Volume"))
+
+    def test_wiki_health_checks_all_budgets_and_skips_maintenance_off(self):
+        # Set up over-budget conditions on Alpha Wiki
+        self._populate_same_month_over_budget_log(self.ids["alpha_log"], entry_count=11, chars_per_entry=3200)
+        # Misplaced older entry inserted above newer one
+        self.fake._register_block(
+            self.ids["alpha_log"],
+            make_block("31000000000000000000000000008881", "heading_2", "2026-11-01 — Out of order"),
+            pos="start",
+        )
+        # Orphan page not in Index
+        orphan_id = self.fake.add_page("20000000000000000000000000000099", "Orphan Spec", parent_id=self.ids["alpha_land"], blocks=[
+            make_block("20000000000000000000000000000991", "paragraph", "Explains orphan protocol clearly."),
+        ])
+        self.fake._register_block(self.ids["alpha_land"], make_block(orphan_id, "child_page", "Orphan Spec"))
+        # Stale Current page (>60 days) + oversized content page (>15,000 chars)
+        stale_big = self.fake.add_page(
+            "20000000000000000000000000000098",
+            "Plan v1.6",
+            parent_id=self.ids["alpha_land"],
+            last_edited_time="2026-08-01T00:00:00.000Z",
+            blocks=[
+                make_block("20000000000000000000000000000981", "paragraph", "*Status: Current*"),
+                make_block("20000000000000000000000000000982", "paragraph", "z" * 16000),
+            ],
+        )
+        v2_page = self.fake.add_page(
+            "20000000000000000000000000000097",
+            "Plan v2.0",
+            parent_id=self.ids["alpha_land"],
+            last_edited_time="2026-12-20T00:00:00.000Z",
+            blocks=[make_block("20000000000000000000000000000971", "paragraph", "*Status: Current*")],
+        )
+        self.fake._register_block(self.ids["alpha_land"], make_block(stale_big, "child_page", "Plan v1.6"))
+        self.fake._register_block(self.ids["alpha_land"], make_block(v2_page, "child_page", "Plan v2.0"))
+
+        # Index with >10 sessions, broken link, series duplicate Current, >200 char line
+        self.fake._register_block(self.ids["alpha_index"], make_block("20000000000000000000000000000201", "bulleted_list_item", rich_text=[rt("Plan v1.6", mention_page=stale_big), rt(" — CURRENT")]))
+        self.fake._register_block(self.ids["alpha_index"], make_block("20000000000000000000000000000202", "bulleted_list_item", rich_text=[rt("Plan v2.0", mention_page=v2_page), rt(" — CURRENT")]))
+        self.fake._register_block(self.ids["alpha_index"], make_block("20000000000000000000000000000203", "bulleted_list_item", rich_text=[rt("Dead Link", mention_page="dead0000000000000000000000000001")]))
+        self.fake._register_block(self.ids["alpha_index"], make_block("20000000000000000000000000000210", "heading_2", "Sessions"))
+        for s_idx in range(12):
+            self.fake._register_block(self.ids["alpha_index"], make_block(f"20000000000000000000000000021{s_idx:03d}", "bulleted_list_item", f"2026-12-{28 - s_idx:02d} — Session {s_idx}"))
+
+        self.fake.calls.clear()
+        code, out, _ = run_cli(self.fake, ["wiki", "health", "--all", "--json"], env=self.env)
+        self.assertEqual(code, 0, out)
+        # Zero mutating calls
+        self.assertEqual([m for m, _, _ in self.fake.calls if m in ("PATCH", "DELETE")], [])
+        # Retired log never requested
+        self.assertEqual([p for _, p, _ in self.fake.calls if self.ids["retired_log"] in p], [])
+        report = json.loads(out)
+        self.assertFalse(report["clean"])
+        by_name = {w["name"]: w for w in report["wikis"]}
+        self.assertTrue(by_name["Legacy Fleet"]["skipped"])
+        kinds = {i["kind"] for i in by_name["Alpha Wiki"]["issues"]}
+        for expected in (
+            "log_over_budget",
+            "log_out_of_order",
+            "index_line_too_long",
+            "sessions_over_budget",
+            "page_over_budget",
+            "current_page_stale",
+            "missing_index_line",
+            "broken_index_link",
+            "duplicate_current_series",
+        ):
+            self.assertIn(expected, kinds, f"Missing health issue {expected}; got {kinds}")
+
+    def test_wiki_tidy_trims_same_month_log_keeps_5_repairs_index_and_is_idempotent(self):
+        self._populate_same_month_over_budget_log(self.ids["alpha_log"], entry_count=12, chars_per_entry=3200)
+        # Add orphan page, >10 sessions, and scattered archive links in Index
+        orphan_id = self.fake.add_page("20000000000000000000000000000099", "Orphan Spec", parent_id=self.ids["alpha_land"], blocks=[
+            make_block("20000000000000000000000000000991", "paragraph", "*Type: Concept*"),
+            make_block("20000000000000000000000000000992", "paragraph", "First real sentence explaining the spec. Second sentence."),
+        ])
+        self.fake._register_block(self.ids["alpha_land"], make_block(orphan_id, "child_page", "Orphan Spec"))
+        old_arc = self.fake.add_page("20000000000000000000000000000088", "Log Archive — 2026-09", parent_id=self.ids["alpha_land"])
+        self.fake._register_block(self.ids["alpha_index"], make_block("20000000000000000000000000000288", "bulleted_list_item", rich_text=[rt("Log Archive — 2026-09", mention_page=old_arc)]))
+        self.fake._register_block(self.ids["alpha_index"], make_block("20000000000000000000000000000210", "heading_2", "Sessions"))
+        for s_idx in range(13):
+            self.fake._register_block(self.ids["alpha_index"], make_block(f"20000000000000000000000000021{s_idx:03d}", "bulleted_list_item", f"2026-12-{28 - s_idx:02d} — Session {s_idx}"))
+
+        # Dry run makes zero mutations
+        self.fake.calls.clear()
+        c_dry, o_dry, _ = run_cli(self.fake, ["wiki", "tidy", "Alpha Wiki", "--dry-run"], env=self.env)
+        self.assertEqual(c_dry, 0, o_dry)
+        self.assertEqual([m for m, _, _ in self.fake.calls if m in ("POST", "PATCH", "DELETE")], [])
+
+        # Real run repairs everything
+        c_run, o_run, _ = run_cli(self.fake, ["wiki", "tidy", "Alpha Wiki"], env=self.env)
+        self.assertEqual(c_run, 0, o_run)
+
+        live_log = [b for b in self.fake.children[self.ids["alpha_log"]] if not b.get("archived")]
+        live_entries = nc.segment_log_blocks(live_log, nc.DEFAULT_WIKI_RULES)["entries"]
+        self.assertGreaterEqual(len(live_entries), 5)
+        live_chars = len("\n".join(nc.render_blocks(live_log, show_ids=False, max_depth=1)))
+        self.assertLessEqual(live_chars, 20000)
+        # Child page block stayed live
+        self.assertTrue(any(b["type"] == "child_page" for b in live_log))
+        # Orphan page now linked in Index with its first sentence
+        idx_text = "\n".join(nc.render_blocks([b for b in self.fake.children[self.ids["alpha_index"]] if not b.get("archived")]))
+        self.assertIn(orphan_id, idx_text)
+        self.assertIn("First real sentence explaining the spec.", idx_text)
+        # Archive hub page exists with one link in Index
+        self.assertIn("Archive", idx_text)
+        # Session archive exists and Sessions has <= 10 entries
+        idx_live = [b for b in self.fake.children[self.ids["alpha_index"]] if not b.get("archived")]
+        sess_sec, _ = nc.slice_section_blocks(idx_live, "Sessions")
+        sess_items = [b for b in sess_sec[1:] if b["type"] in ("bulleted_list_item", "paragraph") and "Session " in nc._block_plain_text(b)]
+        self.assertLessEqual(len(sess_items), 10)
+        # Every entry 0..11 exists exactly once across live Log + new archive page
+        all_entry_titles = [e["heading_text"] for e in live_entries]
+        for pid, pg in self.fake.pages.items():
+            t = nc.extract_title(pg)
+            if t.startswith("Log Archive — 2026-12"):
+                arc_blocks = [b for b in self.fake.children[pid] if not b.get("archived")]
+                arc_entries = nc.segment_log_blocks(arc_blocks, nc.DEFAULT_WIKI_RULES)["entries"]
+                all_entry_titles.extend(e["heading_text"] for e in arc_entries)
+                # Undated sub-heading stayed with its archived entry
+                arc_types = [b["type"] for b in arc_blocks]
+                self.assertIn("heading_3", arc_types)
+        self.assertEqual(len(all_entry_titles), 12)
+        self.assertEqual(len(set(all_entry_titles)), 12)
+
+        # Second run on clean wiki makes ZERO writes!
+        self.fake.calls.clear()
+        c_rep, o_rep, _ = run_cli(self.fake, ["wiki", "tidy", "Alpha Wiki"], env=self.env)
+        self.assertEqual(c_rep, 0, o_rep)
+        muts2 = [m for m, _, _ in self.fake.calls if m in ("POST", "PATCH", "DELETE")]
+        self.assertEqual(muts2, [], f"Second tidy run should make zero writes, got: {muts2}")
+
+    def test_wiki_tidy_moves_misplaced_log_entry(self):
+        self.fake.children[self.ids["alpha_log"]] = []
+        self.fake._register_block(self.ids["alpha_log"], make_block("32000000000000000000000000000001", "heading_2", "2026-12-20 — Middle"))
+        self.fake._register_block(self.ids["alpha_log"], make_block("32000000000000000000000000000002", "bulleted_list_item", "Middle detail"))
+        self.fake._register_block(self.ids["alpha_log"], make_block("32000000000000000000000000000003", "heading_2", "2026-12-25 — Newest stuck below"))
+        self.fake._register_block(self.ids["alpha_log"], make_block("32000000000000000000000000000004", "bulleted_list_item", "Newest detail"))
+        self.fake._register_block(self.ids["alpha_log"], make_block("32000000000000000000000000000005", "heading_2", "2026-12-10 — Oldest"))
+
+        code, out, _ = run_cli(self.fake, ["wiki", "tidy", "Alpha Wiki"], env=self.env)
+        self.assertEqual(code, 0, out)
+        live = [b for b in self.fake.children[self.ids["alpha_log"]] if not b.get("archived")]
+        entries = nc.segment_log_blocks(live, nc.DEFAULT_WIKI_RULES)["entries"]
+        self.assertEqual([e["date"].isoformat() for e in entries], ["2026-12-25", "2026-12-20", "2026-12-10"])
+
+    def test_wiki_tidy_hash_mismatch_deletes_nothing_and_removes_copy(self):
+        self._populate_same_month_over_budget_log(self.ids["alpha_log"], entry_count=12, chars_per_entry=3200)
+        before_ids = [b["id"] for b in self.fake.children[self.ids["alpha_log"]]]
+
+        # Corrupt the archive copy on read-back so hash fails
+        orig_canon = nc.canonical_blocks_digest
+        call_n = {"n": 0}
+
+        def bad_digest(blocks):
+            call_n["n"] += 1
+            cnt, sha = orig_canon(blocks)
+            if call_n["n"] == 2:
+                return cnt, "0" * 64
+            return cnt, sha
+
+        with mock.patch.object(nc, "canonical_blocks_digest", side_effect=bad_digest):
+            code, out, err = run_cli(self.fake, ["wiki", "tidy", "Alpha Wiki"], env=self.env)
+        self.assertEqual(code, 6)
+        combined = out + err
+        self.assertIn("Wiki tidy failed for: Alpha Wiki.", combined)
+        self.assertIn("The live page did not change.", combined)
+        # Live Log must have 0 deleted blocks!
+        after_ids = [b["id"] for b in self.fake.children[self.ids["alpha_log"]] if not b.get("archived")]
+        self.assertEqual(before_ids, after_ids)
+        # Unverified archive copy must be archived (removed)
+        arc_pages = [p for p in self.fake.pages.values() if nc.extract_title(p).startswith("Log Archive")]
+        self.assertTrue(all(p["archived"] for p in arc_pages))
+
+    def test_wiki_tidy_skips_deleting_block_edited_during_run(self):
+        self._populate_same_month_over_budget_log(self.ids["alpha_log"], entry_count=12, chars_per_entry=3200)
+        watched_id = "31000000000000000000000000001103"  # oldest entry bullet
+        orig_req = self.fake.request
+
+        def mutate_on_get(method, path, body=None, **kw):
+            if method == "GET" and watched_id in path:
+                self.fake.blocks[watched_id]["last_edited_time"] = "2026-12-28T23:59:59.000Z"
+            return orig_req(method, path, body, **kw)
+
+        with mock.patch.object(self.fake, "request", side_effect=mutate_on_get):
+            code, out, _ = run_cli(self.fake, ["wiki", "tidy", "Alpha Wiki"], env=self.env)
+        self.assertEqual(code, 0, out)
+        self.assertFalse(self.fake.blocks[watched_id]["archived"], "Modified block must not be deleted")
+
+    def test_wiki_tidy_concurrent_lock_stops_second_run(self):
+        # Put a fresh lock in Alpha Wiki's Schema code block
+        self.fake.blocks["20000000000000000000000000000043"]["code"]["rich_text"] = [
+            rt(f"wiki-rules: 1\nlog_order: newest-first\ntidy_lock: {nc._utc_now().strftime('%Y-%m-%dT%H:%M:%SZ')} otherhost\n")
+        ]
+        self._populate_same_month_over_budget_log(self.ids["alpha_log"], entry_count=12, chars_per_entry=3200)
+        before_count = len(self.fake.children[self.ids["alpha_log"]])
+
+        code, out, err = run_cli(self.fake, ["wiki", "tidy", "Alpha Wiki"], env=self.env)
+        self.assertEqual(code, 6)
+        self.assertIn("lock", (out + err).lower())
+        self.assertEqual(len([b for b in self.fake.children[self.ids["alpha_log"]] if not b.get("archived")]), before_count)
+
+    def test_wiki_tidy_halfway_stop_then_failed_resume_preserves_every_entry_once(self):
+        self._populate_same_month_over_budget_log(self.ids["alpha_log"], entry_count=12, chars_per_entry=3200)
+        orig_req = self.fake.request
+        del_count = {"n": 0}
+
+        def crash_mid_delete(method, path, body=None, **kw):
+            if method == "DELETE":
+                del_count["n"] += 1
+                if del_count["n"] >= 4:
+                    raise nc.NotionAPIError(503, method, path, "service unavailable")
+            return orig_req(method, path, body, **kw)
+
+        with mock.patch.object(nc, "TIDY_RETRY_WAIT_SECONDS", 0):
+            with mock.patch.object(self.fake, "request", side_effect=crash_mid_delete):
+                code1, out1, err1 = run_cli(self.fake, ["wiki", "tidy", "Alpha Wiki"], env=self.env)
+
+        self.assertEqual(code1, 6)
+        combined1 = out1 + err1
+        self.assertIn("Wiki tidy failed for: Alpha Wiki.", combined1)
+        self.assertIn("The archive copy is complete.", combined1)
+        self.assertIn("old entries are still on the live page.", combined1)
+        self.assertIn("notion-cli wiki tidy --failed", combined1)
+
+        # Resume with --failed
+        code2, out2, _ = run_cli(self.fake, ["wiki", "tidy", "--failed"], env=self.env)
+        self.assertEqual(code2, 0, out2)
+
+        # Failure records cleared in BOTH places
+        state = json.loads((self.home / ".config/notion-cli/tidy-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["failed"], {})
+        schema_code = nc._block_plain_text(self.fake.blocks["20000000000000000000000000000043"])
+        self.assertNotIn("tidy_failed:", schema_code)
+
+        # Every entry 0..11 exists ONCE across live Log + archive
+        live_log = [b for b in self.fake.children[self.ids["alpha_log"]] if not b.get("archived")]
+        titles = [e["heading_text"] for e in nc.segment_log_blocks(live_log, nc.DEFAULT_WIKI_RULES)["entries"]]
+        arc_pages = [p for p in self.fake.pages.values() if nc.extract_title(p).startswith("Log Archive — 2026-12") and not p["archived"]]
+        self.assertEqual(len(arc_pages), 1, "Must reuse same archive page, not create a second")
+        arc_blocks = [b for b in self.fake.children[arc_pages[0]["id"]] if not b.get("archived")]
+        titles.extend(e["heading_text"] for e in nc.segment_log_blocks(arc_blocks, nc.DEFAULT_WIKI_RULES)["entries"])
+        self.assertEqual(len(titles), 12)
+        self.assertEqual(len(set(titles)), 12)
+
+    def test_review_safety_invariants_all_14_defects(self):
+        # 1. Nested uncopiable child_page protects parent from deletion
+        nested_parent = make_block(
+            "33000000000000000000000000000001",
+            "bulleted_list_item",
+            "Parent with child page",
+            children=[make_block("33000000000000000000000000000002", "child_page", "Keep Me")],
+        )
+        nested_parent["children"] = [make_block("33000000000000000000000000000002", "child_page", "Keep Me")]
+        self.assertFalse(nc._is_copiable_block(nested_parent))
+
+        # 2. Archive pointer callout at bottom is NOT swallowed into last entry
+        # 3. Dated body paragraph / heading_3 inside heading_2 entry does NOT split entry
+        sample_log = [
+            make_block("33000000000000000000000000000010", "heading_2", "2026-12-25 — Real entry"),
+            make_block("33000000000000000000000000000011", "heading_3", "2026-10-01 — Historical reference"),
+            make_block("33000000000000000000000000000012", "paragraph", "2026-09-01: earlier baseline note"),
+            make_block("33000000000000000000000000000013", "callout", "Older entries archived -> Log Archive"),
+        ]
+        seg = nc.segment_log_blocks(sample_log, nc.DEFAULT_WIKI_RULES)
+        self.assertEqual(len(seg["entries"]), 1)
+        self.assertEqual(len(seg["entries"][0]["blocks"]), 3)
+        self.assertEqual(len(seg["standing_blocks"]), 1)
+
+        # 4. Concurrent edit on nested child skips deleting parent
+        p_blk = make_block("33000000000000000000000000000020", "bulleted_list_item", "Outer", last_edited_time="2026-12-20T10:00:00.000Z")
+        c_blk = make_block("33000000000000000000000000000021", "bulleted_list_item", "Inner", last_edited_time="2026-12-20T10:00:00.000Z")
+        p_blk["bulleted_list_item"]["children"] = [c_blk]
+        self.fake._register_block(self.ids["alpha_log"], p_blk)
+        # Snapshot before edit
+        snap_tree = [b for b in self.fake.children[self.ids["alpha_log"]] if b["id"] == "33000000000000000000000000000020"][0]
+        snap_tree["children"] = self.fake.children["33000000000000000000000000000020"]
+        child_times = nc._snapshot_child_edited_times(snap_tree)
+        # Edit child timestamp without touching parent timestamp
+        self.fake.blocks["33000000000000000000000000000021"]["last_edited_time"] = "2026-12-28T23:59:59.000Z"
+        with mock.patch.object(nc, "api_request", side_effect=self.fake.request):
+            st = nc._safe_delete_block("33000000000000000000000000000020", "2026-12-20T10:00:00.000Z", child_edited_times=child_times)
+        self.assertEqual(st, "skipped_modified")
+        self.assertFalse(self.fake.blocks["33000000000000000000000000000020"]["archived"])
+
+        # 5. >2,000-char rich_text block chunks <= 1900 on write while keeping canonical digest identical
+        big_blk = make_block("33000000000000000000000000000030", "paragraph", rich_text=[rt("a" * 1500), rt("a" * 1500)])
+        for_write = nc.strip_block_for_copy(big_blk, for_canonical=False)
+        for sp in for_write["paragraph"]["rich_text"]:
+            self.assertLessEqual(len(sp["text"]["content"]), nc.MAX_TEXT_SPAN)
+        self.assertEqual(nc.canonical_blocks_digest([big_blk]), nc.canonical_blocks_digest([for_write]))
+
+        # 6. Exact-set wiki compare catches dropped #4 despite #42, $10 despite $100, $1.5M vs $1.5k, url prefix
+        o_f = self.home / "cmp_old.md"
+        n_f = self.home / "cmp_new.md"
+        o_f.write_text("PR #4 and PR #42, $10 and $100, $1.5M, https://example.com/a and https://example.com/ab\n", encoding="utf-8")
+        n_f.write_text("PR #42, $100, $1.5k, https://example.com/ab\n", encoding="utf-8")
+        c_cmp, o_cmp, _ = run_cli(self.fake, ["wiki", "compare", str(o_f), str(n_f), "--json"], env=self.env)
+        self.assertEqual(c_cmp, 1)
+        d_cmp = json.loads(o_cmp)
+        self.assertIn("#4", d_cmp["prs"])
+        self.assertIn("$10", d_cmp["amounts"])
+        self.assertIn("$1.5M", d_cmp["amounts"])
+        self.assertIn("https://example.com/a", d_cmp["urls"])
+
+        # 7. Global "all wikis" outage is ACTUALLY retried on `wiki tidy --failed` (not silently dropped!)
+        def all_down(method, path, body=None, **kw):
+            raise nc.NotionAPIError(None, method, path, "offline", is_network=True)
+
+        with mock.patch.object(nc, "TIDY_RETRY_WAIT_SECONDS", 0):
+            with mock.patch.object(self.fake, "request", side_effect=all_down):
+                c_down, _, _ = run_cli(self.fake, ["wiki", "tidy", "--all"], env=self.env)
+        self.assertEqual(c_down, 6)
+        # wiki log prints local outage notice when Notion is down
+        ent_f = self.home / "down_ent.md"
+        ent_f.write_text("## 2026-12-28 — Test\n- item\n", encoding="utf-8")
+        with mock.patch.object(self.fake, "request", side_effect=all_down):
+            c_ld, _, e_ld = run_cli(self.fake, ["wiki", "log", "Alpha Wiki", "--file", str(ent_f)], env=self.env)
+        self.assertEqual(c_ld, 1)
+        self.assertIn("Wiki tidy failed for:", e_ld)
+        # Now Notion is back: --failed retries ALL wikis and clears "all wikis"
+        self.fake.children[self.ids["alpha_log"]] = []
+        c_rec, o_rec, _ = run_cli(self.fake, ["wiki", "tidy", "--failed"], env=self.env)
+        self.assertEqual(c_rec, 0, o_rec)
+        self.assertIn("Alpha Wiki", o_rec)
+        self.assertNotIn("No failed wikis", o_rec)
+        st_after = json.loads((self.home / ".config/notion-cli/tidy-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(st_after["failed"], {})
+
+        # 8. Repair 4 on oldest-first Sessions keeps 10 NEWEST by date, moves oldest
+        self.fake.children[self.ids["alpha_index"]] = [
+            make_block("33000000000000000000000000000400", "heading_2", "Sessions"),
+        ]
+        # Append 12 sessions in OLDEST-FIRST order (days 01..12)
+        for day in range(1, 13):
+            self.fake._register_block(
+                self.ids["alpha_index"],
+                make_block(f"33000000000000000000000000040{day:03d}", "bulleted_list_item", f"2026-12-{day:02d} — Session day {day}"),
+            )
+        c_s4, o_s4, _ = run_cli(self.fake, ["wiki", "tidy", "Alpha Wiki"], env=self.env)
+        self.assertEqual(c_s4, 0, o_s4)
+        idx_now = "\n".join(nc.render_blocks([b for b in self.fake.children[self.ids["alpha_index"]] if not b.get("archived")]))
+        self.assertIn("2026-12-12", idx_now)
+        self.assertIn("2026-12-03", idx_now)
+        self.assertNotIn("2026-12-01", idx_now)
+        self.assertNotIn("2026-12-02", idx_now)
+
+        # 9. Trashed archive page during --failed resume refuses to delete live blocks
+        trashed_arc = self.fake.add_page("33000000000000000000000000000500", "Log Archive — Trashed", archived=True, blocks=[
+            make_block("33000000000000000000000000000501", "heading_2", "2026-12-01 — Old"),
+        ])
+        with mock.patch.object(nc, "api_request", side_effect=self.fake.request):
+            with self.assertRaises(nc.TidyVerifyError):
+                nc._resume_verified_archive_trim({"log_id": self.ids["alpha_log"]}, nc.DEFAULT_WIKI_RULES, trashed_arc)
+
+        # 10. per-day log accepts exact same heading `## 2026-12-28` with new bullets
+        d_land = self.fake.add_page("33000000000000000000000000000601", "PerDay Same", blocks=[
+            make_block("33000000000000000000000000000610", "heading_2", "Local conventions"),
+            make_block("33000000000000000000000000000611", "code", "wiki-rules: 1\nlog_day: per-day\n"),
+        ])
+        d_log = self.fake.add_page("33000000000000000000000000000603", "Log", parent_id=d_land, blocks=[
+            make_block("33000000000000000000000000000620", "heading_2", "2026-12-28"),
+            make_block("33000000000000000000000000000621", "bulleted_list_item", "First"),
+        ])
+        self._write_config({
+            "registry": self.ids["registry"],
+            "extra": [{"name": "PerDay Same", "index": d_land, "log": d_log, "schema": d_land}],
+            "approvers": [],
+        })
+        pd_f = self.home / "pd.md"
+        pd_f.write_text("## 2026-12-28\n- Second\n", encoding="utf-8")
+        c_pd, o_pd, e_pd = run_cli(self.fake, ["wiki", "log", "PerDay Same", "--file", str(pd_f)], env=self.env)
+        self.assertEqual(c_pd, 0, o_pd + e_pd)
+
+        # 11. wiki health --all persists last_full_check
+        c_h, _, _ = run_cli(self.fake, ["wiki", "health", "--all", "--json"], env=self.env)
+        self.assertEqual(c_h, 0)
+        st_h = json.loads((self.home / ".config/notion-cli/tidy-state.json").read_text(encoding="utf-8"))
+        self.assertTrue(st_h.get("last_full_check"))
+
+    def test_wiki_tidy_all_one_fails_others_succeed_exit_6_and_inline_untouched(self):
+        # Alpha Wiki fails on GET children; alpha Wiki and Inline Co succeed
+        self.fake.fail_rules[("GET", f"/blocks/{self.ids['alpha_log']}/children")] = [502, 502]
+        with mock.patch.object(nc, "TIDY_RETRY_WAIT_SECONDS", 0):
+            code, out, err = run_cli(self.fake, ["wiki", "tidy", "--all"], env=self.env)
+        self.assertEqual(code, 6)
+        combined = out + err
+        self.assertIn("Wiki tidy failed for: Alpha Wiki.", combined)
+        self.assertIn("Reason:", combined)
+        self.assertIn("State: The live page did not change.", combined)
+        self.assertIn("Run it again: notion-cli wiki tidy --failed", combined)
+        # alpha Wiki got last_tidy written (other wikis finished!)
+        self.assertIn("alpha Wiki", combined)
+        # Legacy Fleet skipped, retired log never touched
+        self.assertEqual([p for _, p, _ in self.fake.calls if self.ids["retired_log"] in p], [])
+
+    def test_notion_down_records_local_failure_and_next_command_prints_it(self):
+        def all_down(method, path, body=None, **kw):
+            raise nc.NotionAPIError(None, method, path, "connection refused", is_network=True)
+
+        with mock.patch.object(nc, "TIDY_RETRY_WAIT_SECONDS", 0):
+            with mock.patch.object(self.fake, "request", side_effect=all_down):
+                c1, o1, e1 = run_cli(self.fake, ["wiki", "tidy", "--all"], env=self.env)
+        self.assertEqual(c1, 6)
+        self.assertIn("Wiki tidy failed for:", o1 + e1)
+        state_file = self.home / ".config/notion-cli/tidy-state.json"
+        self.assertTrue(state_file.is_file())
+
+        # Next command prints failure even when Notion is back or still down
+        c2, o2, e2 = run_cli(self.fake, ["wiki", "list"], env=self.env)
+        self.assertEqual(c2, 0)
+        self.assertIn("Wiki tidy failed for:", o2 + e2)
+
+    def test_maintenance_due_reminder_in_orient_and_log(self):
+        self.fake.blocks["20000000000000000000000000000043"]["code"]["rich_text"] = [
+            rt("wiki-rules: 1\nlog_order: newest-first\nlast_tidy: 2026-11-01T00:00:00Z\n")
+        ]
+        c_o, o_o, _ = run_cli(self.fake, ["wiki", "orient", "Alpha Wiki"], env=self.env)
+        self.assertEqual(c_o, 0)
+        self.assertIn("maintenance due:", o_o)
+
+        entry = self.home / "rem.md"
+        entry.write_text("## 2026-12-28 — Check reminder\n- Done.\n", encoding="utf-8")
+        c_l, o_l, _ = run_cli(self.fake, ["wiki", "log", "Alpha Wiki", "--file", str(entry)], env=self.env)
+        self.assertEqual(c_l, 0)
+        self.assertIn("maintenance due:", o_l)
+
+    def test_wiki_compare_finds_missing_facts(self):
+        old_f = self.home / "old.md"
+        new_f = self.home / "new.md"
+        old_f.write_text(
+            "Merged commit a1b2c3d in PR #42 on 2026-11-15 costing $1,250.00 (0.75% fee) see https://example.com/spec\n",
+            encoding="utf-8",
+        )
+        new_f.write_text(
+            "Merged commit a1b2c3d on 2026-11-15 costing $1,250.00\n",
+            encoding="utf-8",
+        )
+        c1, o1, _ = run_cli(self.fake, ["wiki", "compare", str(old_f), str(new_f), "--json"], env=self.env)
+        self.assertEqual(c1, 1)
+        diff = json.loads(o1)
+        self.assertEqual(diff["shas"], [])
+        self.assertIn("#42", diff["prs"])
+        self.assertIn("0.75%", diff["amounts"])
+        self.assertIn("https://example.com/spec", diff["urls"])
+
+        c2, o2, _ = run_cli(self.fake, ["wiki", "compare", str(old_f), str(old_f), "--json"], env=self.env)
+        self.assertEqual(c2, 0)
+        self.assertEqual(json.loads(o2)["missing_count"], 0)
+
+    def test_wiki_proposals_checks_approver_id(self):
+        maint_id = self.fake.add_page("10000000000000000000000000000099", "Maintenance", parent_id=self.ids["home"], blocks=[
+            make_block(
+                "10000000000000000000000000009901",
+                "to_do",
+                "Archive Plan v1.6",
+                extra={"checked": True},
+                last_edited_by="11111111111111111111111111111188",  # approver!
+            ),
+            make_block(
+                "10000000000000000000000000009902",
+                "to_do",
+                "Unauthorized merge",
+                extra={"checked": True},
+                last_edited_by="22222222222222222222222222222277",  # NOT in approvers!
+            ),
+            make_block(
+                "10000000000000000000000000009903",
+                "to_do",
+                "Unchecked item",
+                extra={"checked": False},
+                last_edited_by="11111111111111111111111111111188",
+            ),
+        ])
+        self.fake._register_block(self.ids["home"], make_block(maint_id, "child_page", "Maintenance"))
+
+        c_all, o_all, _ = run_cli(self.fake, ["wiki", "proposals", "--json"], env=self.env)
+        self.assertEqual(c_all, 0, o_all)
+        all_p = json.loads(o_all)
+        self.assertEqual(len(all_p), 3)
+        self.assertTrue(all_p[0]["approved"])
+        self.assertFalse(all_p[1]["approved"])
+        self.assertFalse(all_p[2]["approved"])
+
+        c_app, o_app, _ = run_cli(self.fake, ["wiki", "proposals", "--approved", "--json"], env=self.env)
+        self.assertEqual(c_app, 0)
+        app_p = json.loads(o_app)
+        self.assertEqual(len(app_p), 1)
+        self.assertEqual(app_p[0]["text"], "Archive Plan v1.6")
+
+    def test_cross_machine_failed_resume_and_retry_wait_and_expired_lock(self):
+        # 1. Expired lock (>2h old) does not block tidy
+        self.fake.blocks["20000000000000000000000000000043"]["code"]["rich_text"] = [
+            rt("wiki-rules: 1\nlog_order: newest-first\ntidy_lock: 2026-01-01T00:00:00Z stalehost\n")
+        ]
+        self._populate_same_month_over_budget_log(self.ids["alpha_log"], entry_count=12, chars_per_entry=3200)
+        orig_req = self.fake.request
+        del_count = {"n": 0}
+
+        def crash_mid_delete(method, path, body=None, **kw):
+            if method == "DELETE":
+                del_count["n"] += 1
+                if del_count["n"] >= 3:
+                    raise nc.NotionAPIError(429, method, path, "rate limited")
+            return orig_req(method, path, body, **kw)
+
+        sleep_calls = []
+        with mock.patch.object(nc.time, "sleep", side_effect=lambda s: sleep_calls.append(s)):
+            with mock.patch.object(self.fake, "request", side_effect=crash_mid_delete):
+                c1, _, _ = run_cli(self.fake, ["wiki", "tidy", "Alpha Wiki"], env=self.env)
+        self.assertEqual(c1, 6)
+        self.assertIn(60, sleep_calls, "Expected a 60s retry wait on HTTP 429")
+
+        # 2. Simulate running --failed on ANOTHER machine (no local tidy-state.json!)
+        state_path = self.home / ".config/notion-cli/tidy-state.json"
+        state_path.unlink()
+        c2, o2, _ = run_cli(self.fake, ["wiki", "tidy", "--failed"], env=self.env)
+        self.assertEqual(c2, 0, o2)
+        live_log = [b for b in self.fake.children[self.ids["alpha_log"]] if not b.get("archived")]
+        arc_pages = [p for p in self.fake.pages.values() if nc.extract_title(p).startswith("Log Archive — 2026-12") and not p["archived"]]
+        self.assertEqual(len(arc_pages), 1)
+        titles = [e["heading_text"] for e in nc.segment_log_blocks(live_log, nc.DEFAULT_WIKI_RULES)["entries"]]
+        titles.extend(
+            e["heading_text"]
+            for e in nc.segment_log_blocks([b for b in self.fake.children[arc_pages[0]["id"]] if not b.get("archived")], nc.DEFAULT_WIKI_RULES)["entries"]
+        )
+        self.assertEqual(len(titles), 12)
+        self.assertEqual(len(set(titles)), 12)
+
+    def test_review_safety_invariants_all_14_defects(self):
+        # 1. Nested uncopiable child_page protects parent from deletion
+        nested_parent = make_block(
+            "33000000000000000000000000000001",
+            "bulleted_list_item",
+            "Parent with child page",
+            children=[make_block("33000000000000000000000000000002", "child_page", "Keep Me")],
+        )
+        nested_parent["children"] = [make_block("33000000000000000000000000000002", "child_page", "Keep Me")]
+        self.assertFalse(nc._is_copiable_block(nested_parent))
+
+        # 2. Archive pointer callout at bottom is NOT swallowed into last entry
+        # 3. Dated body paragraph / heading_3 inside heading_2 entry does NOT split entry
+        sample_log = [
+            make_block("33000000000000000000000000000010", "heading_2", "2026-12-25 — Real entry"),
+            make_block("33000000000000000000000000000011", "heading_3", "2026-10-01 — Historical reference"),
+            make_block("33000000000000000000000000000012", "paragraph", "2026-09-01: earlier baseline note"),
+            make_block("33000000000000000000000000000013", "callout", "Older entries archived -> Log Archive"),
+        ]
+        seg = nc.segment_log_blocks(sample_log, nc.DEFAULT_WIKI_RULES)
+        self.assertEqual(len(seg["entries"]), 1)
+        self.assertEqual(len(seg["entries"][0]["blocks"]), 3)
+        self.assertEqual(len(seg["standing_blocks"]), 1)
+
+        # 4. Concurrent edit on nested child skips deleting parent
+        p_blk = make_block("33000000000000000000000000000020", "bulleted_list_item", "Outer", last_edited_time="2026-12-20T10:00:00.000Z")
+        c_blk = make_block("33000000000000000000000000000021", "bulleted_list_item", "Inner", last_edited_time="2026-12-20T10:00:00.000Z")
+        p_blk["bulleted_list_item"]["children"] = [c_blk]
+        self.fake._register_block(self.ids["alpha_log"], p_blk)
+        # Snapshot before edit
+        snap_tree = [b for b in self.fake.children[self.ids["alpha_log"]] if b["id"] == "33000000000000000000000000000020"][0]
+        snap_tree["children"] = self.fake.children["33000000000000000000000000000020"]
+        child_times = nc._snapshot_child_edited_times(snap_tree)
+        # Edit child timestamp without touching parent timestamp
+        self.fake.blocks["33000000000000000000000000000021"]["last_edited_time"] = "2026-12-28T23:59:59.000Z"
+        with mock.patch.object(nc, "api_request", side_effect=self.fake.request):
+            st = nc._safe_delete_block("33000000000000000000000000000020", "2026-12-20T10:00:00.000Z", child_edited_times=child_times)
+        self.assertEqual(st, "skipped_modified")
+        self.assertFalse(self.fake.blocks["33000000000000000000000000000020"]["archived"])
+
+        # 5. >2,000-char rich_text block chunks <= 1900 on write while keeping canonical digest identical
+        big_blk = make_block("33000000000000000000000000000030", "paragraph", rich_text=[rt("a" * 1500), rt("a" * 1500)])
+        for_write = nc.strip_block_for_copy(big_blk, for_canonical=False)
+        for sp in for_write["paragraph"]["rich_text"]:
+            self.assertLessEqual(len(sp["text"]["content"]), nc.MAX_TEXT_SPAN)
+        self.assertEqual(nc.canonical_blocks_digest([big_blk]), nc.canonical_blocks_digest([for_write]))
+
+        # 6. Exact-set wiki compare catches dropped #4 despite #42, $10 despite $100, $1.5M vs $1.5k, url prefix
+        o_f = self.home / "cmp_old.md"
+        n_f = self.home / "cmp_new.md"
+        o_f.write_text("PR #4 and PR #42, $10 and $100, $1.5M, https://example.com/a and https://example.com/ab\n", encoding="utf-8")
+        n_f.write_text("PR #42, $100, $1.5k, https://example.com/ab\n", encoding="utf-8")
+        c_cmp, o_cmp, _ = run_cli(self.fake, ["wiki", "compare", str(o_f), str(n_f), "--json"], env=self.env)
+        self.assertEqual(c_cmp, 1)
+        d_cmp = json.loads(o_cmp)
+        self.assertIn("#4", d_cmp["prs"])
+        self.assertIn("$10", d_cmp["amounts"])
+        self.assertIn("$1.5M", d_cmp["amounts"])
+        self.assertIn("https://example.com/a", d_cmp["urls"])
+
+        # 7. Global "all wikis" outage is ACTUALLY retried on `wiki tidy --failed` (not silently dropped!)
+        def all_down(method, path, body=None, **kw):
+            raise nc.NotionAPIError(None, method, path, "offline", is_network=True)
+
+        with mock.patch.object(nc, "TIDY_RETRY_WAIT_SECONDS", 0):
+            with mock.patch.object(self.fake, "request", side_effect=all_down):
+                c_down, _, _ = run_cli(self.fake, ["wiki", "tidy", "--all"], env=self.env)
+        self.assertEqual(c_down, 6)
+        # wiki log prints local outage notice when Notion is down
+        ent_f = self.home / "down_ent.md"
+        ent_f.write_text("## 2026-12-28 — Test\n- item\n", encoding="utf-8")
+        with mock.patch.object(self.fake, "request", side_effect=all_down):
+            c_ld, _, e_ld = run_cli(self.fake, ["wiki", "log", "Alpha Wiki", "--file", str(ent_f)], env=self.env)
+        self.assertEqual(c_ld, 1)
+        self.assertIn("Wiki tidy failed for:", e_ld)
+        # Now Notion is back: --failed retries ALL wikis and clears "all wikis"
+        self.fake.children[self.ids["alpha_log"]] = []
+        c_rec, o_rec, _ = run_cli(self.fake, ["wiki", "tidy", "--failed"], env=self.env)
+        self.assertEqual(c_rec, 0, o_rec)
+        self.assertIn("Alpha Wiki", o_rec)
+        self.assertNotIn("No failed wikis", o_rec)
+        st_after = json.loads((self.home / ".config/notion-cli/tidy-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(st_after["failed"], {})
+
+        # 8. Repair 4 on oldest-first Sessions keeps 10 NEWEST by date, moves oldest
+        self.fake.children[self.ids["alpha_index"]] = [
+            make_block("33000000000000000000000000000400", "heading_2", "Sessions"),
+        ]
+        # Append 12 sessions in OLDEST-FIRST order (days 01..12)
+        for day in range(1, 13):
+            self.fake._register_block(
+                self.ids["alpha_index"],
+                make_block(f"33000000000000000000000000040{day:03d}", "bulleted_list_item", f"2026-12-{day:02d} — Session day {day}"),
+            )
+        c_s4, o_s4, _ = run_cli(self.fake, ["wiki", "tidy", "Alpha Wiki"], env=self.env)
+        self.assertEqual(c_s4, 0, o_s4)
+        idx_now = "\n".join(nc.render_blocks([b for b in self.fake.children[self.ids["alpha_index"]] if not b.get("archived")]))
+        self.assertIn("2026-12-12", idx_now)
+        self.assertIn("2026-12-03", idx_now)
+        self.assertNotIn("2026-12-01", idx_now)
+        self.assertNotIn("2026-12-02", idx_now)
+
+        # 9. Trashed archive page during --failed resume refuses to delete live blocks
+        trashed_arc = self.fake.add_page("33000000000000000000000000000500", "Log Archive — Trashed", archived=True, blocks=[
+            make_block("33000000000000000000000000000501", "heading_2", "2026-12-01 — Old"),
+        ])
+        with mock.patch.object(nc, "api_request", side_effect=self.fake.request):
+            with self.assertRaises(nc.TidyVerifyError):
+                nc._resume_verified_archive_trim({"log_id": self.ids["alpha_log"]}, nc.DEFAULT_WIKI_RULES, trashed_arc)
+
+        # 10. per-day log accepts exact same heading `## 2026-12-28` with new bullets
+        d_land = self.fake.add_page("33000000000000000000000000000601", "PerDay Same", blocks=[
+            make_block("33000000000000000000000000000610", "heading_2", "Local conventions"),
+            make_block("33000000000000000000000000000611", "code", "wiki-rules: 1\nlog_day: per-day\n"),
+        ])
+        d_log = self.fake.add_page("33000000000000000000000000000603", "Log", parent_id=d_land, blocks=[
+            make_block("33000000000000000000000000000620", "heading_2", "2026-12-28"),
+            make_block("33000000000000000000000000000621", "bulleted_list_item", "First"),
+        ])
+        self._write_config({
+            "registry": self.ids["registry"],
+            "extra": [{"name": "PerDay Same", "index": d_land, "log": d_log, "schema": d_land}],
+            "approvers": [],
+        })
+        pd_f = self.home / "pd.md"
+        pd_f.write_text("## 2026-12-28\n- Second\n", encoding="utf-8")
+        c_pd, o_pd, e_pd = run_cli(self.fake, ["wiki", "log", "PerDay Same", "--file", str(pd_f)], env=self.env)
+        self.assertEqual(c_pd, 0, o_pd + e_pd)
+
+        # 11. wiki health --all persists last_full_check
+        c_h, _, _ = run_cli(self.fake, ["wiki", "health", "--all", "--json"], env=self.env)
+        self.assertEqual(c_h, 0)
+        st_h = json.loads((self.home / ".config/notion-cli/tidy-state.json").read_text(encoding="utf-8"))
+        self.assertTrue(st_h.get("last_full_check"))
+
 
 
 if __name__ == "__main__":

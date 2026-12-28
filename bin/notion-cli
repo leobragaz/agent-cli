@@ -163,8 +163,9 @@ def resolve_token_with_source() -> tuple[str, str]:
             return tok, f"env-file:{candidate}"
 
     print(
-        "Error: Notion token not found in environment, SA_DISPATCH_NOTION_ENV, macOS Keychain, or Hermes .env.\n"
-        "Store it in Keychain with: security add-generic-password -U -a \"$USER\" -s \"NOTION_TOKEN\" -w",
+        "Error: Notion token not found in environment, SA_DISPATCH_NOTION_ENV, macOS Keychain, ~/.config/notion-cli/env, or Hermes .env.\n"
+        "Store it in Keychain with: security add-generic-password -U -a \"$USER\" -s \"NOTION_TOKEN\" -w\n"
+        "Or write NOTION_TOKEN=... to ~/.config/notion-cli/env (chmod 600).",
         file=sys.stderr,
     )
     sys.exit(1)
@@ -322,7 +323,14 @@ def md_to_blocks(text: str) -> list[dict]:
             continue
 
         if stripped.startswith("```"):
-            lang = stripped[3:].strip() or "plain text"
+            raw_lang = stripped[3:].strip()
+            lang_aliases = {
+                "": "plain text",
+                "text": "plain text",
+                "txt": "plain text",
+                "plaintext": "plain text",
+            }
+            lang = lang_aliases.get(raw_lang.lower(), raw_lang)
             code_lines = []
             i += 1
             while i < len(lines) and not lines[i].strip().startswith("```"):
@@ -679,7 +687,14 @@ def _extract_media_url(data: dict) -> str:
     return ""
 
 
-def render_blocks(blocks: list[dict], indent: int = 0, show_ids: bool = False, max_depth: int = 2) -> list[str]:
+def render_blocks(
+    blocks: list[dict],
+    indent: int = 0,
+    show_ids: bool = False,
+    max_depth: int = 2,
+    *,
+    raise_on_error: bool = False,
+) -> list[str]:
     out: list[str] = []
     pad = "  " * indent
     for blk in blocks:
@@ -688,6 +703,13 @@ def render_blocks(blocks: list[dict], indent: int = 0, show_ids: bool = False, m
         data = blk.get(btype, {})
         prefix = f"[{bid}] " if show_ids else ""
         text = rich_text_to_str(data.get("rich_text", [])) if isinstance(data, dict) else ""
+
+        def _get_kids() -> list[dict]:
+            if "children" in blk and isinstance(blk["children"], list):
+                return blk["children"]
+            if isinstance(data, dict) and isinstance(data.get("children"), list):
+                return data["children"]
+            return fetch_children(bid, raise_on_error=raise_on_error)
 
         line = ""
         if btype == "paragraph":
@@ -734,7 +756,7 @@ def render_blocks(blocks: list[dict], indent: int = 0, show_ids: bool = False, m
         elif btype == "table":
             if show_ids:
                 out.append(f"{pad}[{bid}] (table)")
-            rows = fetch_children(bid)
+            rows = _get_kids()
             for idx, r in enumerate(rows):
                 if r.get("type") == "table_row":
                     rpref = f"[{r.get('id')}] " if show_ids else ""
@@ -746,8 +768,8 @@ def render_blocks(blocks: list[dict], indent: int = 0, show_ids: bool = False, m
         elif btype in ("column_list", "column", "synced_block"):
             if show_ids:
                 out.append(f"{pad}[{bid}] ({btype})")
-            if blk.get("has_children") and indent < max_depth:
-                out.extend(render_blocks(fetch_children(bid), indent=indent, show_ids=show_ids, max_depth=max_depth))
+            if (blk.get("has_children") or blk.get("children")) and indent < max_depth:
+                out.extend(render_blocks(_get_kids(), indent=indent, show_ids=show_ids, max_depth=max_depth, raise_on_error=raise_on_error))
             continue
         else:
             line = f"{pad}{prefix}[{btype}] {text}".rstrip()
@@ -755,8 +777,8 @@ def render_blocks(blocks: list[dict], indent: int = 0, show_ids: bool = False, m
         if line:
             out.append(line)
 
-        if blk.get("has_children") and btype not in ("child_page", "child_database", "table") and indent < max_depth:
-            out.extend(render_blocks(fetch_children(bid), indent=indent + 1, show_ids=show_ids, max_depth=max_depth))
+        if (blk.get("has_children") or blk.get("children")) and btype not in ("child_page", "child_database", "table") and indent < max_depth:
+            out.extend(render_blocks(_get_kids(), indent=indent + 1, show_ids=show_ids, max_depth=max_depth, raise_on_error=raise_on_error))
     return out
 
 
@@ -1524,7 +1546,7 @@ The shared conventions for every wiki in this space. Each wiki may keep a short 
 
 ## Page template
 
-```text
+```plain text
 # Page Title
 
 *Type: [Concept | Component | Agent | Decision | Runbook | Session]*
@@ -1653,7 +1675,8 @@ def parse_tidy_failed_rule(raw_val: str) -> dict:
 
 def get_wiki_failure_record(wiki_name: str, rules: dict | None = None) -> dict | None:
     state = load_tidy_state()
-    local_rec = state.get("failed", {}).get(wiki_name)
+    failed = state.get("failed", {})
+    local_rec = failed.get(wiki_name)
     if local_rec:
         return local_rec
     if rules and rules.get("tidy_failed"):
@@ -1666,6 +1689,8 @@ def get_wiki_failure_record(wiki_name: str, rules: dict | None = None) -> dict |
             "archive_page_id": parsed.get("archive_page_id", ""),
             "stage": parsed.get("stage", ""),
         }
+    if "all wikis" in failed:
+        return failed["all wikis"]
     return None
 
 
@@ -2140,26 +2165,42 @@ def discover_local_rules(
     )
 
 
-def extract_block_date(blk: dict, log_entry_mode: str = "heading_2") -> dt.date | None:
+def _is_archive_pointer_block(blk: dict) -> bool:
     btype = blk.get("type", "")
-    if btype not in ("heading_2", "heading_3", "paragraph"):
+    if btype not in ("callout", "quote", "paragraph"):
+        return False
+    txt = _block_plain_text(blk).strip()
+    low = txt.casefold()
+    if low.startswith("older entries archived") or low.startswith("📜"):
+        return True
+    if btype in ("callout", "quote") and ("older entries archived" in low or ("log archive" in low and bool(_extract_all_page_ids_from_blocks([blk])))):
+        return True
+    if btype == "paragraph" and low.startswith("log archive") and bool(_extract_all_page_ids_from_blocks([blk])):
+        return True
+    return False
+
+
+def _match_date_for_types(blk: dict, allowed_types: set[str]) -> dt.date | None:
+    btype = blk.get("type", "")
+    if btype not in allowed_types:
         return None
     raw = _block_plain_text(blk).strip()
     cleaned = re.sub(r"^#+\s*", "", raw).strip()
     m = LOG_DATE_RE.match(cleaned)
     if not m:
         return None
-    if btype == "paragraph" and log_entry_mode != "paragraph":
-        # Still detect paragraph date entries with clear separator (e.g. "2026-12-22 —" or "2026-12-22 (")
-        rest = cleaned[len(m.group(0)) :].strip()
-        if not (cleaned[10:11] in (" ", "—", "-", "(", ":") and (rest or len(cleaned) == 10)):
-            return None
+    if btype == "paragraph":
         if not re.match(r"^\d{4}-\d{2}-\d{2}(?:\s+[—–\-(]|\s*:|\s*$)", cleaned):
             return None
     try:
         return dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
     except ValueError:
         return None
+
+
+def extract_block_date(blk: dict, log_entry_mode: str = "heading_2") -> dt.date | None:
+    allowed = {log_entry_mode} if log_entry_mode in ("heading_2", "heading_3", "paragraph") else {"heading_2"}
+    return _match_date_for_types(blk, allowed)
 
 
 def extract_month_heading(blk: dict) -> str | None:
@@ -2182,12 +2223,27 @@ def _entry_heading_level(blk: dict) -> int:
     return 4
 
 
+def _resolve_active_entry_type(blocks: list[dict], rules: dict) -> set[str]:
+    """Use configured log_entry type only; fall back only if page has zero matches for default heading_2."""
+    configured = rules.get("log_entry", "heading_2")
+    if configured in ("heading_3", "paragraph"):
+        return {configured}
+    if any(_match_date_for_types(b, {"heading_2"}) is not None for b in blocks):
+        return {"heading_2"}
+    if any(_match_date_for_types(b, {"heading_3"}) is not None for b in blocks):
+        return {"heading_3"}
+    if any(_match_date_for_types(b, {"paragraph"}) is not None for b in blocks):
+        return {"paragraph"}
+    return {"heading_2"}
+
+
 def segment_log_blocks(blocks: list[dict], rules: dict) -> dict:
     """Split a Log block list into header_blocks, entries, and trailing/standing blocks.
 
     Undated sub-headings deeper than an entry's heading stay inside that entry.
+    Archive pointer callouts are kept in standing_blocks so they are never swallowed into entries.
     """
-    entry_mode = rules.get("log_entry", "heading_2")
+    active_types = _resolve_active_entry_type(blocks, rules)
     header_blocks: list[dict] = []
     entries: list[dict] = []
     standing_blocks: list[dict] = []
@@ -2201,6 +2257,14 @@ def segment_log_blocks(blocks: list[dict], rules: dict) -> dict:
 
     for blk in blocks:
         btype = blk.get("type", "")
+        if _is_archive_pointer_block(blk):
+            if not seen_first:
+                header_blocks.append(blk)
+            else:
+                cur_entry = None
+                standing_blocks.append(blk)
+            continue
+
         mo = extract_month_heading(blk)
         if mo is not None:
             seen_first = True
@@ -2211,7 +2275,7 @@ def segment_log_blocks(blocks: list[dict], rules: dict) -> dict:
             month_headings[mo] = blk
             continue
 
-        edate = extract_block_date(blk, entry_mode)
+        edate = _match_date_for_types(blk, active_types)
         if edate is not None:
             seen_first = True
             in_standing = False
@@ -2467,16 +2531,21 @@ def cmd_wiki_orient(args):
         log_section_lines = ["Log: none configured."]
     else:
         inline_src = index_blocks if (log_mode == "inline" or wiki["index_id"] == wiki["log_id"]) else None
-        log_info = _fetch_newest_log_entries(wiki["log_id"], rules, args.entries, inline_blocks=inline_src)
-        log_section_lines = []
-        for ent in log_info["entries"]:
-            log_section_lines.extend(render_blocks(ent["blocks"], show_ids=False, max_depth=2))
-        if not log_section_lines:
-            log_section_lines = ["(no dated entries found)"]
-        if log_info["has_more"]:
-            notices.append(
-                f"[showing newest {len(log_info['entries'])} Log entries; more exist — pass `--entries {args.entries * 3}` or run `notion-cli read {wiki['log_id']}`]"
+        try:
+            log_info = _fetch_newest_log_entries(
+                wiki["log_id"], rules, args.entries, inline_blocks=inline_src, raise_on_error=True
             )
+            log_section_lines = []
+            for ent in log_info["entries"]:
+                log_section_lines.extend(render_blocks(ent["blocks"], show_ids=False, max_depth=2, raise_on_error=True))
+            if not log_section_lines:
+                log_section_lines = ["(no dated entries found)"]
+            if log_info["has_more"]:
+                notices.append(
+                    f"[showing newest {len(log_info['entries'])} Log entries; more exist — pass `--entries {args.entries * 3}` or run `notion-cli read {wiki['log_id']}`]"
+                )
+        except NotionAPIError as exc:
+            log_section_lines = [f"(could not read Log: {exc.message})"]
 
     due = maintenance_due_reason(rules, log_chars=(log_info["log_chars"] if log_info else None))
     if meta.get("had_other_sections"):
@@ -2648,7 +2717,7 @@ def _make_entry_heading_block(heading_text: str, entry_type: str) -> dict:
 
 
 def _update_last_updated_block(blocks: list[dict], today_str: str) -> str | None:
-    """Update the first 'Last updated: YYYY-MM-DD' block on the page if present."""
+    """Update the first 'Last updated: YYYY-MM-DD' block on the page, preserving span styling."""
     for blk in blocks:
         btype = blk.get("type", "")
         if btype not in ("paragraph", "callout", "quote"):
@@ -2656,12 +2725,28 @@ def _update_last_updated_block(blocks: list[dict], today_str: str) -> str | None
         raw = _block_plain_text(blk)
         if not LAST_UPDATED_RE.search(raw):
             continue
-        rendered = rich_text_to_str((blk.get(btype) or {}).get("rich_text", []))
-        new_text = LAST_UPDATED_RE.sub(rf"\g<1>{today_str}", rendered, count=1)
-        if new_text == rendered:
-            return hex32(blk.get("id", ""))
         bid = hex32(blk.get("id", ""))
-        api_request("PATCH", f"/blocks/{bid}", {btype: {"rich_text": md_to_rich_text(new_text)}})
+        rt_in = (blk.get(btype) or {}).get("rich_text", [])
+        # Replace inside the matching rich_text span to preserve italics/bold/color styling
+        replaced = False
+        new_rt = []
+        for sp in rt_in:
+            sp_clean = _clean_rt_span_for_write(sp)
+            if not replaced and sp_clean.get("type") == "text":
+                txt = sp_clean["text"]["content"]
+                updated = LAST_UPDATED_RE.sub(rf"\g<1>{today_str}", txt, count=1)
+                if updated != txt:
+                    sp_clean["text"]["content"] = updated
+                    replaced = True
+            new_rt.append(sp_clean)
+        if not replaced:
+            # Date spanned multiple rich_text runs; fall back to rendered text update
+            rendered = rich_text_to_str(rt_in)
+            new_text = LAST_UPDATED_RE.sub(rf"\g<1>{today_str}", rendered, count=1)
+            if new_text == rendered:
+                return bid
+            new_rt = md_to_rich_text(new_text)
+        api_request("PATCH", f"/blocks/{bid}", {btype: {"rich_text": new_rt}})
         return bid
     return None
 
@@ -2686,7 +2771,20 @@ def cmd_wiki_log(args):
             file=sys.stderr,
         )
 
-    wikis, _, _ = load_wiki_registry()
+    try:
+        wikis, _, _ = load_wiki_registry(raise_on_error=True)
+    except NotionAPIError as exc:
+        for rec in load_tidy_state().get("failed", {}).values():
+            print(
+                format_failure_notice(
+                    rec.get("wiki", "unknown"),
+                    rec.get("reason", "unknown"),
+                    rec.get("state_text", "The live page did not change."),
+                ),
+                file=sys.stderr,
+            )
+        print(str(exc), file=sys.stderr)
+        sys.exit(1)
     wiki = resolve_wiki(wikis, args.name)
     disc = discover_local_rules(wiki)
     rules = disc["rules"]
@@ -2771,28 +2869,37 @@ def cmd_wiki_log(args):
             )
             sys.exit(4)
 
-    # Duplicate check
-    norm_new = re.sub(r"\s+", " ", heading_text.strip()).casefold()
-    for ent in entries:
-        norm_existing = re.sub(r"\s+", " ", ent["heading_text"].strip()).casefold()
-        if norm_existing == norm_new:
-            print(f"Error: duplicate entry heading already exists: '{heading_text}'.", file=sys.stderr)
-            sys.exit(4)
+    # Determine per-day match before duplicate heading check
+    same_day_entry = next((e for e in entries if e["date"] == edate), None) if day_mode == "per-day" else None
+
+    # Duplicate check (skipped when merging bullets into an existing per-day heading)
+    if same_day_entry is None:
+        norm_new = re.sub(r"\s+", " ", heading_text.strip()).casefold()
+        for ent in entries:
+            norm_existing = re.sub(r"\s+", " ", ent["heading_text"].strip()).casefold()
+            if norm_existing == norm_new:
+                print(f"Error: duplicate entry heading already exists: '{heading_text}'.", file=sys.stderr)
+                sys.exit(4)
 
     # Determine blocks to write and insertion anchor
     blocks_to_write: list[dict] = []
     insert_mode = "append"  # append | prepend | after
     anchor_id: str | None = None
 
-    same_day_entry = next((e for e in entries if e["date"] == edate), None) if day_mode == "per-day" else None
-
     if same_day_entry is not None:
         if not body_blocks:
             print(f"Error: per-day entry for {edate.isoformat()} has no bullets to add.", file=sys.stderr)
             sys.exit(4)
         existing_texts = {_block_plain_text(b).strip() for b in same_day_entry["blocks"][1:]}
-        new_texts = ["".join(s.get("text", {}).get("content", "") for s in b[b["type"]].get("rich_text", [])).strip() for b in body_blocks]
-        if all(t in existing_texts for t in new_texts if t):
+        new_texts = [
+            "".join(
+                (s.get("text") or {}).get("content", s.get("plain_text", ""))
+                for s in (b.get(b["type"]) or {}).get("rich_text", [])
+            ).strip()
+            for b in body_blocks
+        ]
+        non_empty_new = [t for t in new_texts if t]
+        if non_empty_new and all(t in existing_texts for t in non_empty_new):
             print(f"Error: duplicate bullets for {edate.isoformat()}.", file=sys.stderr)
             sys.exit(4)
         blocks_to_write = body_blocks
@@ -2890,6 +2997,10 @@ def cmd_wiki_log(args):
         return
 
     # Execute write in chunks of 100
+    # Notion's PATCH /blocks/{id}/children with `after` or `position: start` returns
+    # the newly inserted blocks PLUS subsequent pre-existing sibling blocks (up to 100).
+    # Filter against pre-existing IDs so we track ONLY the newly created blocks.
+    existing_ids_before = {hex32(b.get("id", "")) for b in all_page_blocks if b.get("id")}
     created_ids: list[str] = []
     cur_anchor = anchor_id
     cur_prepend = insert_mode == "prepend"
@@ -2903,8 +3014,13 @@ def cmd_wiki_log(args):
         elif cur_anchor:
             payload["after"] = cur_anchor
         res = api_request("PATCH", f"/blocks/{target_page_id}/children", payload, version=version)
-        added = res.get("results", [])
-        created_ids.extend(hex32(b.get("id", "")) for b in added if b.get("id"))
+        raw_res = res.get("results", [])
+        added = [b for b in raw_res if hex32(b.get("id", "")) not in existing_ids_before][: len(chunk)]
+        for b in added:
+            hid = hex32(b.get("id", ""))
+            if hid:
+                created_ids.append(hid)
+                existing_ids_before.add(hid)
         if added and (cur_anchor or cur_prepend):
             cur_anchor = added[-1].get("id")
             cur_prepend = False
@@ -2913,7 +3029,14 @@ def cmd_wiki_log(args):
     updated_lu = _update_last_updated_block(all_page_blocks, _today_date().isoformat())
 
     # Mandatory read-back verification (entry + both neighbours)
-    verify_blocks = fetch_children(target_page_id)
+    try:
+        verify_blocks = fetch_children(target_page_id, raise_on_error=True)
+    except NotionAPIError as exc:
+        print(
+            f"Error: read-back failed after writing '{heading_text}' (created_ids={created_ids}) to {wiki['name']} ({target_page_id}): {exc.message}",
+            file=sys.stderr,
+        )
+        sys.exit(5)
     id_positions = {hex32(b.get("id", "")): idx for idx, b in enumerate(verify_blocks)}
     missing = [cid for cid in created_ids if cid not in id_positions]
     if not created_ids or missing:
@@ -3102,7 +3225,7 @@ def cmd_wiki_init(args):
             [
                 f"Local schema delta for {name}.",
                 "## Local conventions",
-                "```text",
+                "```plain text",
                 "wiki-rules: 1",
                 "index: page",
                 "log: page",
@@ -3273,6 +3396,1952 @@ def cmd_wiki_check(args):
             print(f"[{tag}] {r['name']}: {detail}")
     if any_fail:
         sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
+# Wiki maintenance commands: health, tidy, compare, proposals (Step 2)
+# ---------------------------------------------------------------------------
+
+TIDY_RETRY_WAIT_SECONDS = 60
+TIDY_LOCK_TTL_SECONDS = 7200  # 2 hours
+
+UNCOPIABLE_BLOCK_TYPES = frozenset(
+    {"unsupported", "child_page", "child_database", "synced_block", "link_preview"}
+)
+
+BLOCK_COPY_ALLOWLIST: dict[str, set[str]] = {
+    "paragraph": {"rich_text", "color"},
+    "heading_1": {"rich_text", "color", "is_toggleable"},
+    "heading_2": {"rich_text", "color", "is_toggleable"},
+    "heading_3": {"rich_text", "color", "is_toggleable"},
+    "bulleted_list_item": {"rich_text", "color"},
+    "numbered_list_item": {"rich_text", "color"},
+    "to_do": {"rich_text", "checked", "color"},
+    "toggle": {"rich_text", "color"},
+    "callout": {"rich_text", "icon", "color"},
+    "quote": {"rich_text", "color"},
+    "code": {"rich_text", "caption", "language"},
+    "divider": set(),
+    "table": {"table_width", "has_column_header", "has_row_header"},
+    "table_row": {"cells"},
+    "bookmark": {"url", "caption"},
+    "equation": {"expression"},
+    "link_to_page": {"type", "page_id", "database_id"},
+}
+
+SYSTEM_PAGE_TITLES = frozenset(
+    {
+        "index",
+        "log",
+        "schema",
+        "archive",
+        "session archive",
+        "maintenance",
+        "raw sources",
+    }
+)
+
+FOLDER_SECTION_TITLES = frozenset(
+    {
+        "concepts",
+        "components",
+        "agents",
+        "decisions",
+        "runbooks",
+        "sessions",
+    }
+)
+
+VERSION_SERIES_RE = re.compile(r"\bv\d+(?:\.\d+)*\b", re.IGNORECASE)
+
+
+class TidyLockError(RuntimeError):
+    """Raised when another tidy run holds a live lock on the wiki."""
+
+
+class TidyVerifyError(RuntimeError):
+    """Raised when copied blocks fail count or hash verification."""
+
+
+def _is_retryable_error(exc: NotionAPIError) -> bool:
+    return bool(exc.is_network or exc.status in (429, 500, 502, 503, 504))
+
+
+def _prune_nulls(val):
+    if isinstance(val, dict):
+        return {k: _prune_nulls(v) for k, v in val.items() if v is not None}
+    if isinstance(val, list):
+        return [_prune_nulls(v) for v in val]
+    return val
+
+
+def _is_copiable_block(blk: dict) -> bool:
+    """True iff this block AND every descendant in its tree can be safely copied."""
+    btype = blk.get("type")
+    if not btype or btype in UNCOPIABLE_BLOCK_TYPES:
+        return False
+    body = blk.get(btype)
+    if not isinstance(body, dict):
+        return False
+    if btype in ("image", "file", "pdf", "video", "audio") and body.get("type") == "file":
+        return False
+    for child in _block_children_list(blk):
+        if not _is_copiable_block(child):
+            return False
+    return True
+
+
+def _block_children_list(blk: dict) -> list[dict]:
+    kids = blk.get("children")
+    if kids is None:
+        btype = blk.get("type", "")
+        data = blk.get(btype)
+        if isinstance(data, dict):
+            kids = data.get("children")
+    return kids or []
+
+
+def _norm_annotations(ann: dict | None) -> dict:
+    if not isinstance(ann, dict):
+        return {}
+    out = {}
+    for k, v in ann.items():
+        if k == "color":
+            if v and v != "default":
+                out[k] = v
+        elif v:
+            out[k] = bool(v)
+    return out
+
+
+def _clean_rt_span_for_write(span: dict) -> dict:
+    """Convert a GET rich_text span into a clean write-safe span."""
+    stype = span.get("type", "text")
+    ann = _norm_annotations(span.get("annotations"))
+    if stype == "text":
+        t_in = span.get("text") or {}
+        content = str(t_in.get("content", span.get("plain_text", "")))
+        t_out: dict = {"content": content}
+        link_url = ((t_in.get("link") or {}).get("url")) or span.get("href")
+        if link_url:
+            t_out["link"] = {"url": str(link_url)}
+        res: dict = {"type": "text", "text": t_out}
+        if ann:
+            res["annotations"] = ann
+        return res
+    if stype == "mention":
+        m_in = dict(span.get("mention") or {})
+        mtype = m_in.get("type")
+        if mtype == "page" and isinstance(m_in.get("page"), dict):
+            m_out = {"type": "page", "page": {"id": hex32(m_in["page"].get("id", ""))}}
+        elif mtype == "database" and isinstance(m_in.get("database"), dict):
+            m_out = {"type": "database", "database": {"id": hex32(m_in["database"].get("id", ""))}}
+        elif mtype == "user" and isinstance(m_in.get("user"), dict):
+            m_out = {"type": "user", "user": {"id": hex32(m_in["user"].get("id", ""))}}
+        else:
+            m_out = _prune_nulls(m_in)
+        res = {"type": "mention", "mention": m_out}
+        if ann:
+            res["annotations"] = ann
+        return res
+    if stype == "equation":
+        eq = dict(span.get("equation") or {})
+        res = {"type": "equation", "equation": {"expression": str(eq.get("expression", ""))}}
+        if ann:
+            res["annotations"] = ann
+        return res
+    return _prune_nulls({k: v for k, v in span.items() if k not in ("plain_text", "href")})
+
+
+def _rt_run_key(span: dict) -> str:
+    if span.get("type") != "text":
+        return ""
+    sig = {
+        "annotations": span.get("annotations") or {},
+        "link": ((span.get("text") or {}).get("link") or {}).get("url") or "",
+    }
+    return json.dumps(sig, sort_keys=True, ensure_ascii=False)
+
+
+def _coalesce_write_rich_text(spans: list, *, chunk_for_write: bool = False) -> list[dict]:
+    cleaned = [_clean_rt_span_for_write(s) for s in (spans or []) if isinstance(s, dict)]
+    merged: list[dict] = []
+    for sp in cleaned:
+        if sp.get("type") == "text" and merged and merged[-1].get("type") == "text":
+            if _rt_run_key(merged[-1]) == _rt_run_key(sp):
+                merged[-1]["text"]["content"] += sp["text"]["content"]
+                continue
+        merged.append(sp)
+    if not chunk_for_write:
+        return merged
+    # Enforce Notion's 2,000-char rich_text span cap on outbound writes
+    chunked: list[dict] = []
+    for sp in merged:
+        if sp.get("type") == "text":
+            content = (sp.get("text") or {}).get("content", "")
+            if len(content) > MAX_TEXT_SPAN:
+                for piece in _chunk_str(content, MAX_TEXT_SPAN):
+                    piece_sp = json.loads(json.dumps(sp))
+                    piece_sp["text"]["content"] = piece
+                    chunked.append(piece_sp)
+                continue
+        chunked.append(sp)
+    return chunked
+
+
+def strip_block_for_copy(blk: dict, *, for_canonical: bool = False) -> dict:
+    """Allowlist rebuild of a Notion block for safe JSON copy and canonical hashing."""
+    btype = blk.get("type", "")
+    raw_content = _prune_nulls(dict(blk.get(btype) or {}))
+    allowed = BLOCK_COPY_ALLOWLIST.get(btype)
+    if allowed is not None:
+        content = {k: v for k, v in raw_content.items() if k in allowed}
+    else:
+        content = raw_content
+
+    if for_canonical:
+        if content.get("color") == "default":
+            content.pop("color", None)
+        if content.get("is_toggleable") is False:
+            content.pop("is_toggleable", None)
+        if btype == "table":
+            content.setdefault("has_column_header", False)
+            content.setdefault("has_row_header", False)
+
+    chunk_out = not for_canonical
+    if isinstance(content.get("rich_text"), list):
+        content["rich_text"] = _coalesce_write_rich_text(content["rich_text"], chunk_for_write=chunk_out)
+    if isinstance(content.get("caption"), list):
+        content["caption"] = _coalesce_write_rich_text(content["caption"], chunk_for_write=chunk_out)
+    if isinstance(content.get("cells"), list):
+        content["cells"] = [
+            _coalesce_write_rich_text(c, chunk_for_write=chunk_out) if isinstance(c, list) else c
+            for c in content["cells"]
+        ]
+    if btype == "link_to_page":
+        for id_k in ("page_id", "database_id"):
+            if id_k in content:
+                content[id_k] = hex32(content[id_k])
+
+    kids = [c for c in _block_children_list(blk) if _is_copiable_block(c)]
+    if kids:
+        content["children"] = [strip_block_for_copy(c, for_canonical=for_canonical) for c in kids]
+    else:
+        content.pop("children", None)
+
+    return {"object": "block", "type": btype, btype: content}
+
+
+def _count_tree_blocks(blocks: list[dict]) -> int:
+    return sum(1 + _count_tree_blocks(_block_children_list(b)) for b in blocks)
+
+
+def canonical_blocks_digest(blocks: list[dict]) -> tuple[int, str]:
+    """Return (recursive_block_count, sha256) of copiable blocks in canonical form."""
+    stripped = [strip_block_for_copy(b, for_canonical=True) for b in blocks if _is_copiable_block(b)]
+    blob = json.dumps(stripped, sort_keys=True, ensure_ascii=False)
+    return _count_tree_blocks(stripped), hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _fetch_blocks_tree(block_id: str, *, raise_on_error: bool = True) -> list[dict]:
+    """Fetch all blocks recursively, attaching children to each block's 'children' key."""
+    items = fetch_children(block_id, raise_on_error=raise_on_error)
+    for blk in items:
+        btype = blk.get("type", "")
+        if blk.get("has_children") and btype not in ("child_page", "child_database"):
+            blk["children"] = _fetch_blocks_tree(hex32(blk["id"]), raise_on_error=raise_on_error)
+    return items
+
+
+def _append_blocks_deep(
+    parent_id: str,
+    stripped_blocks: list[dict],
+    *,
+    after: str | None = None,
+    prepend: bool = False,
+    existing_sibling_ids: set[str] | None = None,
+    raise_on_error: bool = True,
+) -> list[str]:
+    """Append stripped blocks, handling >100 chunks and >2-level nested children.
+
+    Filters PATCH responses against existing sibling IDs because Notion returns
+    pre-existing trailing siblings after an `after`/`position: start` insert.
+    """
+    if existing_sibling_ids is not None:
+        known_ids = set(existing_sibling_ids)
+    elif after or prepend:
+        known_ids = {hex32(b.get("id", "")) for b in fetch_children(parent_id, raise_on_error=raise_on_error) if b.get("id")}
+    else:
+        known_ids = set()
+
+    created_top_ids: list[str] = []
+    cur_after = after
+    cur_prepend = prepend
+
+    for offset in range(0, len(stripped_blocks), 100):
+        raw_chunk = stripped_blocks[offset : offset + 100]
+        send_chunk: list[dict] = []
+        deferred_children: list[list[dict] | None] = []
+
+        for blk in raw_chunk:
+            bcopy = json.loads(json.dumps(blk))
+            btype = bcopy["type"]
+            body = bcopy.get(btype) or {}
+            kids = body.get("children")
+            # Tables must carry their table_row children inline; for other blocks with grandchildren,
+            # defer nested children so Notion's 2-level create/append nesting limit never triggers.
+            if kids and btype != "table":
+                has_grandkids = any(
+                    isinstance(k.get(k.get("type", "")), dict) and k[k["type"]].get("children")
+                    for k in kids
+                )
+                if has_grandkids:
+                    deferred_children.append(body.pop("children"))
+                else:
+                    deferred_children.append(None)
+            else:
+                deferred_children.append(None)
+            send_chunk.append(bcopy)
+
+        payload: dict = {"children": send_chunk}
+        version = NOTION_VERSION
+        if cur_prepend and offset == 0:
+            version = NOTION_POS_VERSION
+            payload["position"] = {"type": "start"}
+        elif cur_after:
+            payload["after"] = cur_after
+
+        res = api_request("PATCH", f"/blocks/{parent_id}/children", payload, version=version, raise_on_error=raise_on_error)
+        raw_res = res.get("results", [])
+        added = [b for b in raw_res if hex32(b.get("id", "")) not in known_ids][: len(send_chunk)]
+        for idx, created in enumerate(added):
+            cid = hex32(created.get("id", ""))
+            if cid:
+                created_top_ids.append(cid)
+                known_ids.add(cid)
+                if idx < len(deferred_children) and deferred_children[idx]:
+                    _append_blocks_deep(cid, deferred_children[idx], raise_on_error=raise_on_error)
+        if added and (cur_after or cur_prepend):
+            cur_after = added[-1].get("id")
+            cur_prepend = False
+
+    return created_top_ids
+
+
+def _snapshot_child_edited_times(blk: dict) -> dict[str, str]:
+    """Recursively capture {child_id_hex: last_edited_time} for every descendant block."""
+    times: dict[str, str] = {}
+
+    def _walk(nodes: list[dict]):
+        for c in nodes:
+            cid = hex32(c.get("id", ""))
+            if cid:
+                times[cid] = c.get("last_edited_time", "")
+            _walk(_block_children_list(c))
+
+    _walk(_block_children_list(blk))
+    return times
+
+
+def _safe_delete_block(
+    block_id: str,
+    expected_edited_time: str,
+    *,
+    child_edited_times: dict[str, str] | None = None,
+) -> str:
+    """Check last_edited_time on block AND all descendants before deleting.
+
+    Returns 'deleted' | 'skipped_modified' | 'already_gone'.
+    """
+    bid = hex32(block_id)
+    try:
+        current = api_request("GET", f"/blocks/{bid}", raise_on_error=True)
+    except NotionAPIError as exc:
+        if exc.status == 404:
+            return "already_gone"
+        raise
+    if current.get("archived"):
+        return "already_gone"
+    cur_edited = current.get("last_edited_time", "")
+    if expected_edited_time and cur_edited and cur_edited != expected_edited_time:
+        return "skipped_modified"
+
+    # Verify nested children were not modified or added during the run
+    if child_edited_times or current.get("has_children"):
+        expected_kids = child_edited_times or {}
+        live_kids = _fetch_blocks_tree(bid, raise_on_error=True)
+        live_times = _snapshot_child_edited_times({"children": live_kids})
+        for cid, c_time in live_times.items():
+            if cid not in expected_kids:
+                return "skipped_modified"
+            if expected_kids[cid] and c_time and expected_kids[cid] != c_time:
+                return "skipped_modified"
+
+    try:
+        api_request("DELETE", f"/blocks/{bid}", raise_on_error=True)
+    except NotionAPIError as exc:
+        if exc.status == 404:
+            return "already_gone"
+        raise
+    return "deleted"
+
+
+def _write_local_rules_block(disc: dict, rules: dict[str, str]) -> str:
+    """Update or create the wiki's Local conventions code block. Returns code_block_id."""
+    meta = disc["meta"]
+    code_text = serialize_local_rules(rules, meta.get("key_order"))
+    if meta.get("code_block_id"):
+        cid = hex32(meta["code_block_id"])
+        api_request(
+            "PATCH",
+            f"/blocks/{cid}",
+            {"code": {"language": "plain text", "rich_text": _text_spans(code_text)}},
+            raise_on_error=True,
+        )
+        return cid
+
+    target_page = disc.get("rules_page_id") or disc.get("schema_id") or disc.get("landing_id")
+    if not target_page:
+        raise NotionAPIError(None, "PATCH", "/blocks", "No target page for Local conventions", is_network=False)
+
+    code_blk = {
+        "object": "block",
+        "type": "code",
+        "code": {"language": "plain text", "rich_text": _text_spans(code_text)},
+    }
+    if meta.get("heading_id"):
+        res = api_request(
+            "PATCH",
+            f"/blocks/{target_page}/children",
+            {"after": meta["heading_id"], "children": [code_blk]},
+            raise_on_error=True,
+        )
+        added = res.get("results", [])
+        cid = hex32(added[0]["id"]) if added else ""
+    else:
+        heading_blk = {
+            "object": "block",
+            "type": "heading_2",
+            "heading_2": {"rich_text": _text_spans("Local conventions")},
+        }
+        res = api_request(
+            "PATCH",
+            f"/blocks/{target_page}/children",
+            {"children": [heading_blk, code_blk]},
+            raise_on_error=True,
+        )
+        added = res.get("results", [])
+        if len(added) >= 2:
+            meta["heading_id"] = hex32(added[0]["id"])
+            cid = hex32(added[1]["id"])
+        else:
+            cid = ""
+    meta["found"] = True
+    meta["code_block_id"] = cid
+    return cid
+
+
+def _acquire_tidy_lock(disc: dict, rules: dict[str, str]) -> str:
+    """Write tidy_lock and verify via read-back. Raises TidyLockError if another run holds it."""
+    existing = (rules.get("tidy_lock") or "").strip()
+    now = _utc_now()
+    if existing:
+        first_tok = existing.split()[0]
+        ts = _parse_iso_datetime(first_tok)
+        if ts is not None:
+            age = (now - ts).total_seconds()
+            if age < TIDY_LOCK_TTL_SECONDS:
+                raise TidyLockError(f"tidy_lock held by '{existing}' ({int(age)}s old)")
+
+    lock_val = f"{now.strftime('%Y-%m-%dT%H:%M:%SZ')} {socket.gethostname()}-{os.getpid()}"
+    rules["tidy_lock"] = lock_val
+    cid = _write_local_rules_block(disc, rules)
+    if cid:
+        rb = api_request("GET", f"/blocks/{cid}", raise_on_error=True)
+        rb_text = _block_plain_text(rb)
+        rb_lock = ""
+        for ln in rb_text.splitlines():
+            if ln.strip().lower().startswith("tidy_lock:"):
+                rb_lock = ln.split(":", 1)[1].strip()
+                break
+        if rb_lock != lock_val:
+            raise TidyLockError(f"tidy_lock contention: expected '{lock_val}', read '{rb_lock}'")
+    return lock_val
+
+
+def _release_tidy_lock(disc: dict, rules: dict[str, str]) -> None:
+    if rules.get("tidy_lock"):
+        rules["tidy_lock"] = ""
+        try:
+            _write_local_rules_block(disc, rules)
+        except Exception:
+            pass
+
+
+def _is_archive_title(title: str) -> bool:
+    low = (title or "").strip().casefold()
+    return low == "archive" or low == "session archive" or "log archive" in low or low.startswith("📜")
+
+
+def _extract_first_sentence(blocks: list[dict]) -> str:
+    for blk in blocks:
+        btype = blk.get("type", "")
+        if btype not in ("paragraph", "bulleted_list_item", "callout"):
+            continue
+        text = _block_plain_text(blk).strip()
+        if not text:
+            continue
+        low = text.casefold().lstrip("*_ ")
+        if any(low.startswith(p) for p in ("type:", "maintainer:", "last updated", "status:", "sources")):
+            continue
+        m = re.match(r"^(.+?[.!?])(?:\s|$)", text)
+        sent = m.group(1).strip() if m else text
+        return sent[:140].rstrip()
+    return "Wiki page."
+
+
+def _collect_wiki_content_pages(landing_id: str, landing_blocks: list[dict] | None) -> list[dict]:
+    """Find child content pages under landing and standard section folders."""
+    if not landing_id:
+        return []
+    top_blocks = landing_blocks if landing_blocks is not None else fetch_children(landing_id, raise_on_error=True)
+    pages: list[dict] = []
+    seen: set[str] = set()
+
+    for blk in top_blocks:
+        if blk.get("type") != "child_page":
+            continue
+        cid = hex32(blk.get("id", ""))
+        title = (blk.get("child_page") or {}).get("title", "").strip()
+        low = title.casefold()
+        if not cid or low in SYSTEM_PAGE_TITLES or _is_archive_title(title):
+            continue
+        if low in FOLDER_SECTION_TITLES or re.match(r"^\d{2}\s+", title):
+            # Folder container: inspect its direct child_page children
+            try:
+                sub = fetch_children(cid, raise_on_error=True)
+            except NotionAPIError:
+                continue
+            for sb in sub:
+                if sb.get("type") != "child_page":
+                    continue
+                scid = hex32(sb.get("id", ""))
+                stitle = (sb.get("child_page") or {}).get("title", "").strip()
+                slow = stitle.casefold()
+                if not scid or scid in seen or slow in SYSTEM_PAGE_TITLES or _is_archive_title(stitle):
+                    continue
+                seen.add(scid)
+                pages.append({"id": scid, "title": stitle, "section": title})
+            continue
+        if cid not in seen:
+            seen.add(cid)
+            pages.append({"id": cid, "title": title, "section": ""})
+    return pages
+
+
+def _series_key(title: str) -> str | None:
+    if not VERSION_SERIES_RE.search(title or ""):
+        return None
+    norm = VERSION_SERIES_RE.sub("", title)
+    norm = re.sub(r"[^a-z0-9]+", " ", norm.casefold()).strip()
+    return norm or None
+
+
+def _page_marked_current(blocks: list[dict]) -> bool:
+    for blk in blocks[:6]:
+        txt = _block_plain_text(blk)
+        if re.search(r"status\s*:\s*current\b", txt, re.IGNORECASE):
+            return True
+    return False
+
+
+def _line_marked_current(line: str) -> bool:
+    return bool(re.search(r"\bCURRENT\b|status\s*:\s*current\b", line))
+
+
+def _check_log_order_issues(entries: list[dict], log_order: str) -> list[dict]:
+    issues = []
+    for i in range(1, len(entries)):
+        prev_d, cur_d = entries[i - 1]["date"], entries[i]["date"]
+        if log_order == "newest-first" and cur_d > prev_d:
+            issues.append(
+                {
+                    "kind": "log_out_of_order",
+                    "severity": "level1",
+                    "detail": f"Entry '{entries[i]['heading_text']}' ({cur_d}) sits below older entry ({prev_d})",
+                }
+            )
+        elif log_order == "oldest-first" and cur_d < prev_d:
+            issues.append(
+                {
+                    "kind": "log_out_of_order",
+                    "severity": "level1",
+                    "detail": f"Entry '{entries[i]['heading_text']}' ({cur_d}) sits below newer entry ({prev_d})",
+                }
+            )
+    return issues
+
+
+def _get_sessions_items(index_blocks: list[dict]) -> tuple[str | None, list[dict]]:
+    sec, found = slice_section_blocks(index_blocks, "Sessions")
+    if not found:
+        return None, []
+    heading_id = hex32(sec[0].get("id", ""))
+    items = []
+    for b in sec[1:]:
+        if b.get("type") not in ("bulleted_list_item", "numbered_list_item", "paragraph"):
+            continue
+        txt = _block_plain_text(b).strip()
+        if not txt:
+            continue
+        low = txt.casefold()
+        if low.startswith("archive") or "session archive" in low or "archived logs" in low:
+            continue
+        if re.search(r"\d{4}-\d{2}-\d{2}", txt):
+            items.append(b)
+    return heading_id, items
+
+
+def _visible_index_line_len(line: str) -> int:
+    """Measure visible character count of an Index line without counting internal notion:// URLs."""
+    return len(re.sub(r"\[([^\]]+)\]\(notion://[^)]+\)", r"\1", line))
+
+
+def _assess_wiki_health(
+    wiki: dict,
+    *,
+    full_check: bool = False,
+    respect_maintenance_off: bool = True,
+    edited_since_map: dict[str, str] | None = None,
+) -> dict:
+    disc = discover_local_rules(wiki, raise_on_error=True)
+    rules = disc["rules"]
+    result = {
+        "name": wiki["name"],
+        "skipped": False,
+        "skip_reason": None,
+        "score": 0,
+        "log_chars": 0,
+        "index_chars": 0,
+        "last_tidy": rules.get("last_tidy", ""),
+        "tidy_failed": get_wiki_failure_record(wiki["name"], rules),
+        "issues": [],
+    }
+    if respect_maintenance_off and rules.get("maintenance") == "off":
+        result["skipped"] = True
+        result["skip_reason"] = "maintenance: off"
+        return result
+
+    issues = result["issues"]
+    if result["tidy_failed"]:
+        issues.append(
+            {
+                "kind": "tidy_failed",
+                "severity": "level1",
+                "detail": result["tidy_failed"].get("reason", "previous tidy failed"),
+            }
+        )
+
+    b_log = get_budget(rules, "budget_log")
+    b_idx = get_budget(rules, "budget_index")
+    b_line = get_budget(rules, "budget_index_line")
+    b_sess = get_budget(rules, "budget_sessions")
+    b_page = get_budget(rules, "budget_page")
+    b_days = get_budget(rules, "budget_current_days")
+
+    # 1. Index checks
+    idx_blocks = disc["index_blocks"]
+    if idx_blocks is None and wiki.get("index_id"):
+        idx_blocks = fetch_children(wiki["index_id"], raise_on_error=True)
+    idx_blocks = idx_blocks or []
+
+    index_is_inline = rules.get("index") == "inline" or (wiki.get("index_id") and wiki["index_id"] == wiki.get("log_id"))
+    if index_is_inline:
+        idx_sec, idx_found = slice_section_blocks(idx_blocks, "Index")
+        idx_scope = idx_sec[1:] if idx_found else idx_blocks
+    else:
+        idx_scope = idx_blocks
+
+    idx_lines = render_blocks(idx_scope, show_ids=False, max_depth=2, raise_on_error=True)
+    idx_chars = len("\n".join(idx_lines))
+    result["index_chars"] = idx_chars
+    if idx_chars > b_idx:
+        issues.append(
+            {
+                "kind": "index_over_budget",
+                "severity": "level2",
+                "page_id": wiki.get("index_id", ""),
+                "detail": f"Index is {idx_chars:,} chars (budget {b_idx:,})",
+            }
+        )
+
+    for ln in idx_lines:
+        if ln.startswith("#") or ln.startswith("| ---") or not ln.strip():
+            continue
+        vis_len = _visible_index_line_len(ln)
+        if vis_len > b_line:
+            issues.append(
+                {
+                    "kind": "index_line_too_long",
+                    "severity": "level2",
+                    "page_id": wiki.get("index_id", ""),
+                    "detail": f"Index line is {vis_len} chars (budget {b_line}): {ln[:80]}...",
+                }
+            )
+
+    _, sess_items = _get_sessions_items(idx_scope)
+    if len(sess_items) > b_sess:
+        issues.append(
+            {
+                "kind": "sessions_over_budget",
+                "severity": "level1",
+                "page_id": wiki.get("index_id", ""),
+                "detail": f"Index Sessions has {len(sess_items)} entries (budget {b_sess})",
+            }
+        )
+
+    # 2. Log checks (never touch retired Log)
+    log_mode = rules.get("log", "page")
+    if log_mode != "retired" and wiki.get("log_id"):
+        if log_mode == "inline" or wiki["index_id"] == wiki["log_id"]:
+            lg_sec, lg_found = slice_section_blocks(idx_blocks, "Log")
+            log_blocks = lg_sec[1:] if lg_found else []
+        else:
+            log_blocks = fetch_children(wiki["log_id"], raise_on_error=True)
+        log_chars = len("\n".join(render_blocks(log_blocks, show_ids=False, max_depth=2, raise_on_error=True)))
+        result["log_chars"] = log_chars
+        if log_chars > b_log:
+            note = " (inline; not auto-trimmed)" if log_mode == "inline" else ""
+            issues.append(
+                {
+                    "kind": "log_over_budget",
+                    "severity": "level1" if log_mode == "page" else "info",
+                    "page_id": wiki["log_id"],
+                    "detail": f"Live Log is {log_chars:,} chars (budget {b_log:,}){note}",
+                }
+            )
+        seg = segment_log_blocks(log_blocks, rules)
+        issues.extend(_check_log_order_issues(seg["entries"], rules.get("log_order", "newest-first")))
+
+    # 3. Navigation: missing Index lines + broken Index links + content page size + staleness + duplicate Current series
+    expanded_idx = []
+    for b in idx_scope:
+        if b.get("type") == "table":
+            bc = dict(b)
+            bc["children"] = fetch_children(hex32(b["id"]), raise_on_error=True)
+            expanded_idx.append(bc)
+        else:
+            expanded_idx.append(b)
+    linked_ids = set(_extract_all_page_ids_from_blocks(expanded_idx))
+
+    landing_id = disc.get("landing_id") or wiki.get("landing_id", "")
+    child_pages = _collect_wiki_content_pages(landing_id, disc.get("landing_blocks")) if landing_id and not index_is_inline else []
+    for cp in child_pages:
+        if cp["id"] not in linked_ids:
+            issues.append(
+                {
+                    "kind": "missing_index_line",
+                    "severity": "level1",
+                    "page_id": cp["id"],
+                    "detail": f"Page '{cp['title']}' ({cp['id']}) has no link in Index",
+                }
+            )
+
+    skip_self = {x for x in (wiki.get("index_id"), wiki.get("log_id"), landing_id, disc.get("schema_id")) if x}
+    now = _utc_now()
+    last_tidy_dt = _parse_iso_datetime(rules.get("last_tidy", ""))
+    series_current: dict[str, list[tuple[str, str]]] = {}
+
+    # Track CURRENT markers directly on Index lines
+    for ln in idx_lines:
+        ids_in_ln = NOTION_LINK_RE.findall(ln)
+        if ids_in_ln and _line_marked_current(ln):
+            m_title = re.search(r"\[([^\]]+)\]\(notion://", ln)
+            if m_title:
+                sk = _series_key(m_title.group(1))
+                if sk:
+                    series_current.setdefault(sk, []).append((m_title.group(1), hex32(ids_in_ln[0])))
+
+    # On incremental runs (not full_check, recent last_tidy, search map available), inspect only pages edited since last_tidy
+    recently_edited: set[str] | None = None
+    if not full_check and last_tidy_dt is not None and edited_since_map is not None:
+        recently_edited = {
+            pid for pid, ts in edited_since_map.items()
+            if (p_dt := _parse_iso_datetime(ts)) is not None and p_dt > last_tidy_dt
+        }
+
+    for lid in sorted(linked_ids - skip_self):
+        if recently_edited is not None and lid not in recently_edited:
+            continue
+        try:
+            pg = api_request("GET", f"/pages/{lid}", raise_on_error=True)
+        except NotionAPIError as exc:
+            issues.append(
+                {
+                    "kind": "broken_index_link",
+                    "severity": "level2",
+                    "page_id": lid,
+                    "detail": f"Index link {lid} failed to open: {exc.message}",
+                }
+            )
+            continue
+        if pg.get("archived"):
+            issues.append(
+                {
+                    "kind": "broken_index_link",
+                    "severity": "level2",
+                    "page_id": lid,
+                    "detail": f"Index link '{extract_title(pg)}' ({lid}) is archived/trashed",
+                }
+            )
+            continue
+        title = extract_title(pg)
+        if _is_archive_title(title):
+            continue
+        edited_str = pg.get("last_edited_time", "")
+        edited_dt = _parse_iso_datetime(edited_str)
+        try:
+            p_blocks = fetch_children(lid, raise_on_error=True)
+        except NotionAPIError:
+            continue
+        p_chars = len("\n".join(render_blocks(p_blocks, show_ids=False, max_depth=2, raise_on_error=True)))
+        if p_chars > b_page:
+            issues.append(
+                {
+                    "kind": "page_over_budget",
+                    "severity": "level3",
+                    "page_id": lid,
+                    "detail": f"Page '{title}' ({lid}) is {p_chars:,} chars (budget {b_page:,})",
+                }
+            )
+        is_cur = _page_marked_current(p_blocks)
+        if is_cur and edited_dt and (now - edited_dt).days > b_days:
+            issues.append(
+                {
+                    "kind": "current_page_stale",
+                    "severity": "level3",
+                    "page_id": lid,
+                    "detail": f"Page '{title}' ({lid}) marked Current but unedited for {(now - edited_dt).days} days (budget {b_days}d)",
+                }
+            )
+        if is_cur:
+            sk = _series_key(title)
+            if sk:
+                existing_ids = {x[1] for x in series_current.get(sk, [])}
+                if lid not in existing_ids:
+                    series_current.setdefault(sk, []).append((title, lid))
+
+    for sk, items in series_current.items():
+        if len(items) > 1:
+            names_str = ", ".join(f"'{t}' ({i})" for t, i in items)
+            issues.append(
+                {
+                    "kind": "duplicate_current_series",
+                    "severity": "level3",
+                    "page_id": items[0][1],
+                    "detail": f"Multiple pages in series '{sk}' are marked Current: {names_str}",
+                }
+            )
+
+    result["score"] = len(issues)
+    return result
+
+
+def cmd_wiki_health(args):
+    wikis, _, _ = load_wiki_registry()
+    if args.all:
+        targets = wikis
+        respect_off = True
+    elif args.names:
+        targets = [resolve_wiki(wikis, n) for n in args.names]
+        respect_off = False
+    else:
+        targets = wikis
+        respect_off = True
+
+    state = load_tidy_state()
+    last_full = _parse_iso_datetime(state.get("last_full_check", ""))
+    full_check = bool(args.full) or (last_full is None) or ((_utc_now() - last_full).days >= 30)
+
+    edited_map: dict[str, str] | None = None
+    if not full_check:
+        try:
+            sr = api_request(
+                "POST",
+                "/search",
+                {"page_size": 100, "sort": {"direction": "descending", "timestamp": "last_edited_time"}},
+                raise_on_error=True,
+            )
+            edited_map = {
+                hex32(x["id"]): x.get("last_edited_time", "")
+                for x in sr.get("results", [])
+                if x.get("object") == "page" and x.get("id")
+            }
+        except NotionAPIError:
+            full_check = True
+
+    reports = []
+    for w in targets:
+        try:
+            rep = _assess_wiki_health(
+                w,
+                full_check=full_check,
+                respect_maintenance_off=respect_off,
+                edited_since_map=edited_map,
+            )
+        except NotionAPIError as exc:
+            rep = {
+                "name": w["name"],
+                "skipped": False,
+                "skip_reason": None,
+                "score": 1,
+                "log_chars": 0,
+                "index_chars": 0,
+                "last_tidy": "",
+                "tidy_failed": None,
+                "issues": [{"kind": "access_error", "severity": "level1", "detail": str(exc)}],
+            }
+        reports.append(rep)
+
+    now_iso = _utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
+    if full_check and (args.all or not args.names):
+        try:
+            state["last_full_check"] = now_iso
+            save_tidy_state(state)
+        except OSError:
+            pass
+
+    clean = all(r["skipped"] or not r["issues"] for r in reports)
+    out = {
+        "checked_at": now_iso,
+        "full_check": full_check,
+        "clean": clean,
+        "wikis": reports,
+    }
+    if args.json:
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return
+
+    for r in reports:
+        if r["skipped"]:
+            print(f"[SKIP] {r['name']} ({r['skip_reason']})")
+            continue
+        status = "OK" if not r["issues"] else f"{len(r['issues'])} issue(s)"
+        print(f"[{status}] {r['name']} | log={r['log_chars']:,}c | index={r['index_chars']:,}c")
+        for iss in r["issues"]:
+            print(f"  - [{iss['kind']}] {iss['detail']}")
+
+
+def _ensure_child_hub_page(landing_id: str, title: str, intro_md: str) -> str:
+    kids = fetch_children(landing_id, raise_on_error=True)
+    existing = _find_child_page_id(kids, title)
+    if existing:
+        return existing
+    pg = _create_page_raw(landing_id, title, intro_md, raise_on_error=True)
+    return hex32(pg["id"])
+
+
+def _record_tidy_failure(
+    wiki_name: str,
+    reason: str,
+    *,
+    stage: str,
+    state_text: str,
+    archive_page_id: str = "",
+    archive_title: str = "",
+    remaining_entries: int = 0,
+    archived_block_specs: list[dict] | None = None,
+    disc: dict | None = None,
+    rules: dict[str, str] | None = None,
+) -> dict:
+    now_str = _utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
+    rec = {
+        "wiki": wiki_name,
+        "time": now_str,
+        "reason": reason,
+        "stage": stage,
+        "state_text": state_text,
+        "archive_page_id": archive_page_id,
+        "archive_title": archive_title,
+        "remaining_entries": remaining_entries,
+        "archived_block_specs": archived_block_specs or [],
+    }
+    state = load_tidy_state()
+    state["failed"][wiki_name] = rec
+    save_tidy_state(state)
+
+    if disc is not None and rules is not None:
+        parts = [now_str]
+        if archive_page_id:
+            parts.append(f"archive={archive_page_id}")
+        if stage:
+            parts.append(f"stage={stage}")
+        parts.append(f"state={state_text}")
+        parts.append(reason)
+        rules["tidy_failed"] = " | ".join(parts)
+        try:
+            _write_local_rules_block(disc, rules)
+        except Exception:
+            pass
+    return rec
+
+
+def _clear_tidy_failure(wiki_name: str, disc: dict, rules: dict[str, str]) -> None:
+    state = load_tidy_state()
+    if wiki_name in state.get("failed", {}):
+        del state["failed"][wiki_name]
+        save_tidy_state(state)
+    if rules.get("tidy_failed"):
+        rules["tidy_failed"] = ""
+
+
+def _entries_to_archive_for_budget(
+    entries: list[dict],
+    header_chars: int,
+    standing_chars: int,
+    budget_log: int,
+    target_log: int,
+    *,
+    log_order: str = "newest-first",
+) -> tuple[list[dict], list[dict]]:
+    """Select oldest entries to archive while keeping >= 5 newest entries until <= target_log."""
+    entry_chars = [
+        len("\n".join(render_blocks(e["blocks"], show_ids=False, max_depth=2, raise_on_error=True)))
+        for e in entries
+    ]
+    total = header_chars + standing_chars + sum(entry_chars)
+    if total <= budget_log or len(entries) <= 5:
+        return [], entries
+
+    # Identify indices sorted newest-first (respecting tie-break direction for same-day entries)
+    indexed = list(enumerate(entries))
+    if log_order == "oldest-first":
+        by_newest = sorted(indexed, key=lambda pair: (pair[1]["date"], pair[0]), reverse=True)
+    else:
+        by_newest = sorted(indexed, key=lambda pair: (pair[1]["date"], -pair[0]), reverse=True)
+    removable = [idx for idx, _ in reversed(by_newest[5:])]
+
+    archive_idxs: set[int] = set()
+    cur_total = total
+    for idx in removable:
+        if cur_total <= target_log:
+            break
+        archive_idxs.add(idx)
+        cur_total -= entry_chars[idx]
+
+    to_archive = [entries[i] for i in range(len(entries)) if i in archive_idxs]
+    to_keep = [entries[i] for i in range(len(entries)) if i not in archive_idxs]
+    return to_archive, to_keep
+
+
+def _resume_verified_archive_trim(
+    wiki: dict,
+    rules: dict,
+    archive_page_id: str,
+    archived_block_specs: list[dict] | None = None,
+) -> dict:
+    """Finish deleting live Log blocks that are already identically verified in archive_page_id."""
+    log_id = wiki["log_id"]
+    arc_pg = api_request("GET", f"/pages/{archive_page_id}", raise_on_error=True)
+    if arc_pg.get("archived") or arc_pg.get("in_trash"):
+        raise TidyVerifyError(f"Archive page {archive_page_id} is archived or trashed; refusing to resume trim")
+
+    arc_blocks = _fetch_blocks_tree(archive_page_id, raise_on_error=True)
+    if not arc_blocks:
+        raise TidyVerifyError(f"Archive page {archive_page_id} is empty; refusing to resume trim")
+
+    deleted = 0
+    skipped_mod = 0
+
+    if archived_block_specs:
+        for spec in archived_block_specs:
+            st = _safe_delete_block(
+                spec["id"],
+                spec.get("last_edited_time", ""),
+                child_edited_times=spec.get("child_edited_times"),
+            )
+            if st == "deleted":
+                deleted += 1
+            elif st == "skipped_modified":
+                skipped_mod += 1
+        return {"resumed_deleted": deleted, "skipped_modified": skipped_mod}
+
+    # Cross-machine resume: match entries and remaining blocks against archive_page_id by canonical digest
+    arc_seg = segment_log_blocks(arc_blocks, rules)
+    arc_entry_sigs: set[tuple[int, str]] = set()
+    arc_by_heading: dict[str, set[tuple[int, str]]] = {}
+    for ent in arc_seg["entries"]:
+        copiable = [b for b in ent["blocks"] if _is_copiable_block(b)]
+        if copiable:
+            arc_entry_sigs.add(canonical_blocks_digest(copiable))
+            block_sigs = {canonical_blocks_digest([b]) for b in copiable}
+            arc_by_heading[ent["heading_text"].casefold()] = block_sigs
+
+    live_blocks = _fetch_blocks_tree(log_id, raise_on_error=True)
+    live_seg = segment_log_blocks(live_blocks, rules)
+    for ent in live_seg["entries"]:
+        copiable = [b for b in ent["blocks"] if _is_copiable_block(b)]
+        if not copiable:
+            continue
+        full_match = canonical_blocks_digest(copiable) in arc_entry_sigs
+        partial_match = False
+        if not full_match and ent["heading_text"].casefold() in arc_by_heading:
+            arc_sigs = arc_by_heading[ent["heading_text"].casefold()]
+            partial_match = all(canonical_blocks_digest([b]) in arc_sigs for b in copiable)
+        if full_match or partial_match:
+            for blk in reversed(copiable):
+                st = _safe_delete_block(
+                    blk["id"],
+                    blk.get("last_edited_time", ""),
+                    child_edited_times=_snapshot_child_edited_times(blk),
+                )
+                if st == "deleted":
+                    deleted += 1
+                elif st == "skipped_modified":
+                    skipped_mod += 1
+
+    return {"resumed_deleted": deleted, "skipped_modified": skipped_mod}
+
+
+def _run_tidy_single_wiki(wiki: dict, *, dry_run: bool = False, resume_rec: dict | None = None) -> dict:
+    """Run all 6 tidy repairs on a single wiki with locking, verification, and safety checks."""
+    disc = None
+    rules: dict[str, str] = dict(DEFAULT_WIKI_RULES)
+    lock_acquired = False
+    live_mutated = False
+    stage = "before_write"
+    archive_id_in_progress = ""
+    archive_title_in_progress = ""
+    remaining_entries_count = 0
+    pending_block_specs: list[dict] = []
+
+    try:
+        disc = discover_local_rules(wiki, raise_on_error=True)
+        rules = dict(disc["rules"])
+        actions: list[str] = []
+
+        if rules.get("maintenance") == "off":
+            return {"name": wiki["name"], "status": "skipped", "reason": "maintenance: off", "actions": []}
+        if rules.get("log") == "retired":
+            return {"name": wiki["name"], "status": "skipped", "reason": "log: retired", "actions": []}
+
+        landing_id = disc.get("landing_id") or wiki.get("landing_id", "")
+        index_id = wiki.get("index_id", "")
+        log_id = wiki.get("log_id", "")
+        index_is_inline = rules.get("index") == "inline" or (index_id and index_id == log_id)
+        log_is_inline = rules.get("log") == "inline" or (index_id and index_id == log_id)
+
+        b_log = get_budget(rules, "budget_log")
+        b_target = get_budget(rules, "budget_log_target")
+        b_sess = get_budget(rules, "budget_sessions")
+        log_order = rules.get("log_order", "newest-first")
+
+        # Inspect current state BEFORE locking/writing so clean wikis make zero writes
+        log_blocks = []
+        to_archive: list[dict] = []
+        misplaced_entries: list[dict] = []
+        log_chars = 0
+
+        if not log_is_inline and log_id:
+            log_blocks = _fetch_blocks_tree(log_id, raise_on_error=True)
+            seg = segment_log_blocks(log_blocks, rules)
+            header_chars = len("\n".join(render_blocks(seg["header_blocks"], show_ids=False, max_depth=2, raise_on_error=True)))
+            standing_chars = len("\n".join(render_blocks(seg["standing_blocks"], show_ids=False, max_depth=2, raise_on_error=True)))
+            log_chars = len("\n".join(render_blocks(log_blocks, show_ids=False, max_depth=2, raise_on_error=True)))
+            to_archive, _ = _entries_to_archive_for_budget(
+                seg["entries"], header_chars, standing_chars, b_log, b_target, log_order=log_order
+            )
+            if rules.get("log_group", "none") == "none":
+                order_issues = _check_log_order_issues(seg["entries"], log_order)
+                if order_issues:
+                    misplaced_entries = seg["entries"]
+        elif log_is_inline and index_id:
+            idx_all = disc["index_blocks"] or fetch_children(index_id, raise_on_error=True)
+            lg_sec, lg_found = slice_section_blocks(idx_all, "Log")
+            if lg_found:
+                log_chars = len("\n".join(render_blocks(lg_sec[1:], show_ids=False, max_depth=2, raise_on_error=True)))
+                if log_chars > b_log:
+                    actions.append(f"inline Log is {log_chars:,} chars (over {b_log:,}; reported only, not trimmed)")
+
+        # Index inspection (missing lines, >10 sessions by date, scattered archive links)
+        idx_blocks = _fetch_blocks_tree(index_id, raise_on_error=True) if (index_id and not index_is_inline) else []
+        linked_ids = set(_extract_all_page_ids_from_blocks(idx_blocks)) if idx_blocks else set()
+        missing_pages: list[dict] = []
+        if landing_id and not index_is_inline:
+            for cp in _collect_wiki_content_pages(landing_id, disc.get("landing_blocks")):
+                if cp["id"] not in linked_ids:
+                    missing_pages.append(cp)
+
+        sess_heading_id, sess_items = _get_sessions_items(idx_blocks) if idx_blocks else (None, [])
+        excess_sessions: list[dict] = []
+        if len(sess_items) > b_sess:
+            def _sess_date_key(pair: tuple[int, dict]) -> tuple[str, int]:
+                idx_s, blk_s = pair
+                m_d = ISO_DATE_RE.search(_block_plain_text(blk_s))
+                return (m_d.group(0) if m_d else "0000-00-00", -idx_s)
+
+            ranked_s = sorted(enumerate(sess_items), key=_sess_date_key, reverse=True)
+            keep_s_idxs = {idx_s for idx_s, _ in ranked_s[:b_sess]}
+            excess_sessions = [sess_items[i] for i in range(len(sess_items)) if i not in keep_s_idxs]
+
+        # Detect scattered archive link blocks on Index (only list/paragraph blocks, never tables)
+        archive_hub_id = _find_child_page_id(disc["landing_blocks"] or [], "Archive") if (landing_id and not index_is_inline and disc.get("landing_blocks") is not None) else ""
+        if not archive_hub_id and landing_id and not index_is_inline:
+            l_kids = fetch_children(landing_id, raise_on_error=True)
+            disc["landing_blocks"] = l_kids
+            archive_hub_id = _find_child_page_id(l_kids, "Archive")
+
+        scattered_archive_blocks: list[dict] = []
+        for blk in idx_blocks:
+            if blk.get("type") not in ("bulleted_list_item", "numbered_list_item", "paragraph", "callout"):
+                continue
+            if not _is_copiable_block(blk):
+                continue
+            txt = _block_plain_text(blk)
+            low = txt.casefold()
+            ids_in_blk = _extract_all_page_ids_from_blocks([blk])
+            if not ids_in_blk:
+                continue
+            if archive_hub_id and archive_hub_id in ids_in_blk and "log archive" not in low and "session archive" not in low:
+                continue
+            if "log archive" in low or "session archive" in low:
+                scattered_archive_blocks.append(blk)
+
+        has_resume = bool(resume_rec and resume_rec.get("stage") == "trimming" and resume_rec.get("archive_page_id"))
+        last_tidy_dt = _parse_iso_datetime(rules.get("last_tidy", ""))
+        last_tidy_fresh = last_tidy_dt is not None and ((_utc_now() - last_tidy_dt).total_seconds() < 86400)
+        needs_last_tidy = (not last_tidy_fresh) or bool(rules.get("tidy_failed")) or bool(resume_rec)
+
+        has_repairs = bool(
+            has_resume or to_archive or misplaced_entries or missing_pages or excess_sessions or scattered_archive_blocks
+        )
+
+        if not has_repairs and not needs_last_tidy:
+            return {"name": wiki["name"], "status": "clean", "actions": actions}
+
+        if dry_run:
+            if has_resume:
+                actions.append(f"would resume trim against archive {resume_rec['archive_page_id']}")
+            if to_archive:
+                kept_n = len(segment_log_blocks(log_blocks, rules)["entries"]) - len(to_archive)
+                actions.append(f"would archive {len(to_archive)} oldest Log entries (keeping {kept_n} newest)")
+            if misplaced_entries:
+                actions.append("would reorder misplaced Log entries")
+            if missing_pages:
+                actions.append(f"would add {len(missing_pages)} missing Index line(s)")
+            if excess_sessions:
+                actions.append(f"would move {len(excess_sessions)} older session line(s) to Session archive")
+            if scattered_archive_blocks:
+                actions.append(f"would consolidate {len(scattered_archive_blocks)} archive link(s) onto Archive page")
+            if needs_last_tidy:
+                actions.append("would update last_tidy in Local conventions")
+            return {"name": wiki["name"], "status": "dry-run", "actions": actions}
+
+        archive_id_in_progress = resume_rec.get("archive_page_id", "") if has_resume else ""
+        archive_title_in_progress = resume_rec.get("archive_title", "") if has_resume else ""
+        remaining_entries_count = resume_rec.get("remaining_entries", 0) if has_resume else 0
+        pending_block_specs = list(resume_rec.get("archived_block_specs") or []) if has_resume else []
+
+        _acquire_tidy_lock(disc, rules)
+        lock_acquired = True
+        created_archive_links: list[tuple[str, str]] = []
+
+        # Resume incomplete verified trim first if applicable
+        if has_resume and archive_id_in_progress:
+            stage = "trimming"
+            res_info = _resume_verified_archive_trim(
+                wiki,
+                rules,
+                archive_id_in_progress,
+                archived_block_specs=pending_block_specs or None,
+            )
+            actions.append(f"resumed trim from archive {archive_id_in_progress} (deleted {res_info['resumed_deleted']} block(s))")
+            # Ensure pointer callout & archive hub link exist for resumed archive
+            live_after_res = _fetch_blocks_tree(log_id, raise_on_error=True)
+            if archive_id_in_progress not in set(_extract_all_page_ids_from_blocks(live_after_res)):
+                res_title = archive_title_in_progress
+                if not res_title:
+                    try:
+                        res_title = extract_title(api_request("GET", f"/pages/{archive_id_in_progress}", raise_on_error=True))
+                    except NotionAPIError:
+                        res_title = "Log Archive"
+                ptr_block = {
+                    "object": "block",
+                    "type": "callout",
+                    "callout": {
+                        "icon": {"type": "emoji", "emoji": "📜"},
+                        "rich_text": md_to_rich_text(f"Older entries archived → [{res_title}](notion://{archive_id_in_progress})"),
+                    },
+                }
+                api_request("PATCH", f"/blocks/{log_id}/children", {"children": [ptr_block]}, raise_on_error=True)
+                created_archive_links.append((res_title, archive_id_in_progress))
+            archive_id_in_progress = ""
+            archive_title_in_progress = ""
+            pending_block_specs = []
+            stage = "after_trim"
+            # Refresh live log after resume
+            live_mutated = True
+            log_blocks = _fetch_blocks_tree(log_id, raise_on_error=True)
+            seg = segment_log_blocks(log_blocks, rules)
+            header_chars = len("\n".join(render_blocks(seg["header_blocks"], show_ids=False, max_depth=2, raise_on_error=True)))
+            standing_chars = len("\n".join(render_blocks(seg["standing_blocks"], show_ids=False, max_depth=2, raise_on_error=True)))
+            to_archive, _ = _entries_to_archive_for_budget(
+                seg["entries"], header_chars, standing_chars, b_log, b_target, log_order=log_order
+            )
+            misplaced_entries = seg["entries"] if (rules.get("log_group", "none") == "none" and _check_log_order_issues(seg["entries"], log_order)) else []
+
+        # Repair 1: Trim over-budget Log (copy -> verify count+hash -> delete with recursive last_edited_time check)
+        if to_archive and not log_is_inline and log_id:
+            stage = "copying"
+            dates = [e["date"] for e in to_archive]
+            lo_m, hi_m = f"{min(dates):%Y-%m}", f"{max(dates):%Y-%m}"
+            rng = lo_m if lo_m == hi_m else f"{lo_m} to {hi_m}"
+            arc_title = f"Log Archive — {rng} (snapshot {_today_date().isoformat()})"
+
+            if not archive_hub_id and landing_id:
+                archive_hub_id = _ensure_child_hub_page(landing_id, "Archive", "Archived logs and older sessions.\n")
+            arc_parent = archive_hub_id or landing_id or log_id
+
+            source_blocks: list[dict] = []
+            for ent in to_archive:
+                for b in ent["blocks"]:
+                    if _is_copiable_block(b):
+                        source_blocks.append(b)
+            if rules.get("log_group") == "month":
+                archived_months = {e["month"] for e in to_archive}
+                kept_months = {e["month"] for e in segment_log_blocks(log_blocks, rules)["entries"] if e not in to_archive}
+                empty_months = archived_months - kept_months
+                month_hdr_map = {
+                    m: b for m, b in segment_log_blocks(log_blocks, rules)["month_headings"].items() if m in empty_months
+                }
+            else:
+                month_hdr_map = {}
+
+            src_count, src_sha = canonical_blocks_digest(source_blocks)
+            stripped_payload = [strip_block_for_copy(b) for b in source_blocks]
+
+            arc_pg = _create_page_raw(arc_parent, arc_title, "", raise_on_error=True)
+            arc_id = hex32(arc_pg["id"])
+            archive_id_in_progress = arc_id
+            archive_title_in_progress = arc_title
+            try:
+                if stripped_payload:
+                    _append_blocks_deep(arc_id, stripped_payload, raise_on_error=True)
+                rb_arc = _fetch_blocks_tree(arc_id, raise_on_error=True)
+                arc_count, arc_sha = canonical_blocks_digest(rb_arc)
+            except Exception:
+                try:
+                    api_request("PATCH", f"/pages/{arc_id}", {"archived": True}, raise_on_error=True)
+                except Exception:
+                    pass
+                archive_id_in_progress = ""
+                archive_title_in_progress = ""
+                raise
+
+            if src_count != arc_count or src_sha != arc_sha:
+                try:
+                    api_request("PATCH", f"/pages/{arc_id}", {"archived": True}, raise_on_error=True)
+                except Exception:
+                    pass
+                archive_id_in_progress = ""
+                archive_title_in_progress = ""
+                raise TidyVerifyError(
+                    f"archive verification mismatch (source {src_count}/{src_sha[:10]} vs archive {arc_count}/{arc_sha[:10]})"
+                )
+
+            # Verified! Delete entry body blocks BEFORE entry heading so a mid-entry crash keeps heading intact
+            stage = "trimming"
+            remaining_entries_count = len(to_archive)
+            pending_block_specs = []
+            for ent in to_archive:
+                for b in reversed([x for x in ent["blocks"] if _is_copiable_block(x)]):
+                    pending_block_specs.append(
+                        {
+                            "id": hex32(b["id"]),
+                            "last_edited_time": b.get("last_edited_time", ""),
+                            "child_edited_times": _snapshot_child_edited_times(b),
+                        }
+                    )
+            deleted_blocks = 0
+            skipped_mod = 0
+            months_with_kept_blocks: set[str] = set()
+            for ent in to_archive:
+                if any(not _is_copiable_block(x) for x in ent["blocks"]):
+                    months_with_kept_blocks.add(ent["month"])
+                copiable_rev = list(reversed([x for x in ent["blocks"] if _is_copiable_block(x)]))
+                for b in copiable_rev:
+                    bid_hex = hex32(b["id"])
+                    st = _safe_delete_block(
+                        bid_hex,
+                        b.get("last_edited_time", ""),
+                        child_edited_times=_snapshot_child_edited_times(b),
+                    )
+                    if st == "deleted":
+                        deleted_blocks += 1
+                        live_mutated = True
+                    elif st == "skipped_modified":
+                        skipped_mod += 1
+                        months_with_kept_blocks.add(ent["month"])
+                    pending_block_specs = [s for s in pending_block_specs if s["id"] != bid_hex]
+                remaining_entries_count -= 1
+            for m_key, mblk in month_hdr_map.items():
+                if m_key not in months_with_kept_blocks:
+                    _safe_delete_block(mblk["id"], mblk.get("last_edited_time", ""))
+
+            # Append pointer callout on Log
+            ptr_block = {
+                "object": "block",
+                "type": "callout",
+                "callout": {
+                    "icon": {"type": "emoji", "emoji": "📜"},
+                    "rich_text": md_to_rich_text(f"Older entries archived → [{arc_title}](notion://{arc_id})"),
+                },
+            }
+            api_request("PATCH", f"/blocks/{log_id}/children", {"children": [ptr_block]}, raise_on_error=True)
+            live_mutated = True
+            created_archive_links.append((arc_title, arc_id))
+            note_skip = f", skipped {skipped_mod} modified" if skipped_mod else ""
+            actions.append(f"archived {len(to_archive)} Log entries ({deleted_blocks} blocks deleted{note_skip}) -> {arc_title}")
+            archive_id_in_progress = ""
+            archive_title_in_progress = ""
+            pending_block_specs = []
+            stage = "after_trim"
+
+            # Re-fetch live Log for Repair 2 check
+            log_blocks = _fetch_blocks_tree(log_id, raise_on_error=True)
+            seg = segment_log_blocks(log_blocks, rules)
+            misplaced_entries = seg["entries"] if (rules.get("log_group", "none") == "none" and _check_log_order_issues(seg["entries"], log_order)) else []
+
+        # Repair 2: Move misplaced Log entries to their correct chronological position
+        if misplaced_entries and not log_is_inline and log_id:
+            order = log_order
+            moved_count = 0
+            for _ in range(len(misplaced_entries) + 2):
+                cur_blocks = _fetch_blocks_tree(log_id, raise_on_error=True)
+                cur_seg = segment_log_blocks(cur_blocks, rules)
+                ents = cur_seg["entries"]
+                bad_idx = None
+                for i in range(1, len(ents)):
+                    if (order == "newest-first" and ents[i]["date"] > ents[i - 1]["date"]) or (
+                        order == "oldest-first" and ents[i]["date"] < ents[i - 1]["date"]
+                    ):
+                        bad_idx = i
+                        break
+                if bad_idx is None:
+                    break
+                bad_ent = ents[bad_idx]
+                # Do not partially move an entry containing uncopiable blocks
+                if any(not _is_copiable_block(b) for b in bad_ent["blocks"]):
+                    break
+                copiable = list(bad_ent["blocks"])
+                if not copiable:
+                    break
+                target_idx = 0
+                for j in range(bad_idx):
+                    if (order == "newest-first" and ents[j]["date"] >= bad_ent["date"]) or (
+                        order == "oldest-first" and ents[j]["date"] <= bad_ent["date"]
+                    ):
+                        target_idx = j + 1
+                if target_idx == 0:
+                    first_id = hex32(ents[0]["heading_block"]["id"])
+                    pos_in_page = next((k for k, b in enumerate(cur_blocks) if hex32(b["id"]) == first_id), 0)
+                    anchor = hex32(cur_blocks[pos_in_page - 1]["id"]) if pos_in_page > 0 else None
+                    prepend_flag = pos_in_page == 0
+                else:
+                    anchor = hex32(ents[target_idx - 1]["blocks"][-1]["id"])
+                    prepend_flag = False
+
+                src_cnt, src_sha = canonical_blocks_digest(copiable)
+                stripped = [strip_block_for_copy(b) for b in copiable]
+                cur_existing_ids = {hex32(b.get("id", "")) for b in cur_blocks if b.get("id")}
+                new_ids = _append_blocks_deep(
+                    log_id,
+                    stripped,
+                    after=anchor,
+                    prepend=prepend_flag,
+                    existing_sibling_ids=cur_existing_ids,
+                    raise_on_error=True,
+                )
+                live_mutated = True
+                # Verify newly created blocks before deleting originals
+                rb_all = _fetch_blocks_tree(log_id, raise_on_error=True)
+                rb_map = {hex32(b["id"]): b for b in rb_all}
+                rb_new = [rb_map[nid] for nid in new_ids if nid in rb_map]
+                new_cnt, new_sha = canonical_blocks_digest(rb_new)
+                if new_cnt != src_cnt or new_sha != src_sha:
+                    for nid in new_ids:
+                        if nid not in cur_existing_ids:
+                            try:
+                                api_request("DELETE", f"/blocks/{nid}", raise_on_error=True)
+                            except Exception:
+                                pass
+                    raise TidyVerifyError(f"reorder verification mismatch for '{bad_ent['heading_text']}'")
+                # Delete originals in reverse order (body first, heading last)
+                hit_modified = False
+                for b in reversed(copiable):
+                    st = _safe_delete_block(
+                        b["id"],
+                        b.get("last_edited_time", ""),
+                        child_edited_times=_snapshot_child_edited_times(b),
+                    )
+                    if st == "skipped_modified":
+                        hit_modified = True
+                moved_count += 1
+                if hit_modified:
+                    break
+            if moved_count:
+                actions.append(f"reordered {moved_count} misplaced Log entry(ies)")
+
+        # Repair 3: Add missing Index lines for content pages (never truncate inside notion:// link)
+        if missing_pages and index_id and not index_is_inline:
+            cur_idx = fetch_children(index_id, raise_on_error=True)
+            for cp in missing_pages:
+                try:
+                    p_blocks = fetch_children(cp["id"], raise_on_error=True)
+                    summary = _extract_first_sentence(p_blocks)
+                except NotionAPIError:
+                    summary = "Wiki page."
+                safe_title = cp["title"][:90].rstrip()
+                max_sum = max(20, 190 - len(safe_title) - 6)
+                if len(summary) > max_sum:
+                    summary = summary[: max_sum - 3].rstrip() + "..."
+                line_md = f"- [{safe_title}](notion://{cp['id']}) — {summary}"
+                new_blk = md_to_blocks(line_md)[0]
+                anchor = None
+                if cp.get("section"):
+                    sec_blocks, found = slice_section_blocks(cur_idx, cp["section"])
+                    if found and sec_blocks:
+                        anchor = hex32(sec_blocks[-1]["id"])
+                if anchor is None:
+                    sess_sec, sess_found = slice_section_blocks(cur_idx, "Sessions")
+                    if sess_found and sess_sec:
+                        s_id = hex32(sess_sec[0]["id"])
+                        s_pos = next((i for i, b in enumerate(cur_idx) if hex32(b["id"]) == s_id), 0)
+                        if s_pos > 0:
+                            anchor = hex32(cur_idx[s_pos - 1]["id"])
+                payload: dict = {"children": [new_blk]}
+                if anchor:
+                    payload["after"] = anchor
+                api_request("PATCH", f"/blocks/{index_id}/children", payload, raise_on_error=True)
+                live_mutated = True
+                cur_idx = fetch_children(index_id, raise_on_error=True)
+            actions.append(f"added {len(missing_pages)} missing Index line(s)")
+
+        # Repair 4: Move older session lines (>10) from Index to "Session archive"
+        if excess_sessions and index_id and landing_id and not index_is_inline:
+            sess_arc_id = _ensure_child_hub_page(landing_id, "Session archive", "Older session records moved from Index.\n")
+            copiable_sess = [b for b in excess_sessions if _is_copiable_block(b)]
+            if copiable_sess:
+                src_cnt, src_sha = canonical_blocks_digest(copiable_sess)
+                stripped_s = [strip_block_for_copy(b) for b in copiable_sess]
+                existing_s_ids = {hex32(b["id"]) for b in fetch_children(sess_arc_id, raise_on_error=True) if b.get("id")}
+                created_s = _append_blocks_deep(sess_arc_id, stripped_s, existing_sibling_ids=existing_s_ids, raise_on_error=True)
+                rb_s_all = _fetch_blocks_tree(sess_arc_id, raise_on_error=True)
+                rb_s_map = {hex32(b["id"]): b for b in rb_s_all}
+                rb_s_new = [rb_s_map[nid] for nid in created_s if nid in rb_s_map]
+                new_cnt, new_sha = canonical_blocks_digest(rb_s_new)
+                if new_cnt != src_cnt or new_sha != src_sha:
+                    for nid in created_s:
+                        if nid not in existing_s_ids:
+                            try:
+                                api_request("DELETE", f"/blocks/{nid}", raise_on_error=True)
+                            except Exception:
+                                pass
+                    raise TidyVerifyError("Session archive verification mismatch")
+                for b in copiable_sess:
+                    st = _safe_delete_block(
+                        b["id"],
+                        b.get("last_edited_time", ""),
+                        child_edited_times=_snapshot_child_edited_times(b),
+                    )
+                    if st == "deleted":
+                        live_mutated = True
+                created_archive_links.append(("Session archive", sess_arc_id))
+                actions.append(f"moved {len(copiable_sess)} older session line(s) to Session archive")
+
+        # Repair 5: Put all archive links on one "Archive" page, with one link in Index
+        if (scattered_archive_blocks or created_archive_links) and index_id and landing_id and not index_is_inline:
+            if not archive_hub_id:
+                archive_hub_id = _ensure_child_hub_page(landing_id, "Archive", "Archived logs and older sessions.\n")
+            hub_blocks = _fetch_blocks_tree(archive_hub_id, raise_on_error=True)
+            existing_hub_targets = set(_extract_all_page_ids_from_blocks(hub_blocks))
+            existing_hub_block_ids = {hex32(b["id"]) for b in hub_blocks if b.get("id")}
+
+            for blk in scattered_archive_blocks:
+                if not _is_copiable_block(blk):
+                    continue
+                t_ids = _extract_all_page_ids_from_blocks([blk])
+                if not all(t in existing_hub_targets for t in t_ids):
+                    src_cnt, src_sha = canonical_blocks_digest([blk])
+                    new_ids = _append_blocks_deep(
+                        archive_hub_id,
+                        [strip_block_for_copy(blk)],
+                        existing_sibling_ids=existing_hub_block_ids,
+                        raise_on_error=True,
+                    )
+                    rb_h = {hex32(b["id"]): b for b in _fetch_blocks_tree(archive_hub_id, raise_on_error=True)}
+                    rb_n = [rb_h[nid] for nid in new_ids if nid in rb_h]
+                    if canonical_blocks_digest(rb_n) != (src_cnt, src_sha):
+                        for nid in new_ids:
+                            if nid not in existing_hub_block_ids:
+                                try:
+                                    api_request("DELETE", f"/blocks/{nid}", raise_on_error=True)
+                                except Exception:
+                                    pass
+                        raise TidyVerifyError("Archive hub link copy verification mismatch")
+                    existing_hub_targets.update(t_ids)
+                    existing_hub_block_ids.update(new_ids)
+                st = _safe_delete_block(
+                    blk["id"],
+                    blk.get("last_edited_time", ""),
+                    child_edited_times=_snapshot_child_edited_times(blk),
+                )
+                if st == "deleted":
+                    live_mutated = True
+
+            for title_l, tid_l in created_archive_links:
+                if tid_l not in existing_hub_targets:
+                    link_blk = md_to_blocks(f"- [{title_l}](notion://{tid_l})")[0]
+                    api_request("PATCH", f"/blocks/{archive_hub_id}/children", {"children": [link_blk]}, raise_on_error=True)
+                    existing_hub_targets.add(tid_l)
+
+            # Ensure Index has one link to Archive hub (under ## Archive so it never lands inside ## Sessions)
+            cur_idx_after = _fetch_blocks_tree(index_id, raise_on_error=True)
+            if archive_hub_id not in set(_extract_all_page_ids_from_blocks(cur_idx_after)):
+                arc_sec, arc_found = slice_section_blocks(cur_idx_after, "Archive")
+                hub_line = md_to_blocks(f"- [Archive](notion://{archive_hub_id}) — Archived logs and older sessions")[0]
+                if arc_found and arc_sec:
+                    api_request("PATCH", f"/blocks/{index_id}/children", {"after": hex32(arc_sec[-1]["id"]), "children": [hub_line]}, raise_on_error=True)
+                else:
+                    arc_heading = {"object": "block", "type": "heading_2", "heading_2": {"rich_text": _text_spans("Archive")}}
+                    api_request("PATCH", f"/blocks/{index_id}/children", {"children": [arc_heading, hub_line]}, raise_on_error=True)
+                live_mutated = True
+            actions.append("consolidated archive links onto Archive page")
+
+        # Repair 6: Write last_tidy and clear any previous failure record
+        rules["last_tidy"] = _utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
+        _clear_tidy_failure(wiki["name"], disc, rules)
+        rules["tidy_lock"] = ""
+        _write_local_rules_block(disc, rules)
+        lock_acquired = False
+        return {"name": wiki["name"], "status": "tidied", "actions": actions or ["updated last_tidy"]}
+
+    except TidyLockError as exc:
+        reason = str(exc)
+        if not dry_run:
+            _record_tidy_failure(
+                wiki["name"],
+                reason,
+                stage="before_write",
+                state_text="The live page did not change.",
+            )
+        return {
+            "name": wiki["name"],
+            "status": "failed",
+            "reason": reason,
+            "state_text": "The live page did not change.",
+            "notice": format_failure_notice(wiki["name"], reason, "The live page did not change."),
+        }
+    except (NotionAPIError, TidyVerifyError, Exception) as exc:
+        reason = str(exc)
+        if stage == "trimming" and archive_id_in_progress:
+            n_rem = max(remaining_entries_count, 1)
+            state_text = f"The archive copy is complete. {n_rem} old entries are still on the live page."
+        elif live_mutated:
+            state_text = "Some earlier repairs completed before the failure; check the wiki and run tidy again."
+        else:
+            state_text = "The live page did not change."
+        if lock_acquired:
+            rules["tidy_lock"] = ""
+            lock_acquired = False
+        if not dry_run:
+            _record_tidy_failure(
+                wiki["name"],
+                reason,
+                stage=stage,
+                state_text=state_text,
+                archive_page_id=archive_id_in_progress,
+                archive_title=archive_title_in_progress,
+                remaining_entries=remaining_entries_count,
+                archived_block_specs=pending_block_specs,
+                disc=disc,
+                rules=rules if disc is not None else None,
+            )
+        return {
+            "name": wiki["name"],
+            "status": "failed",
+            "reason": reason,
+            "state_text": state_text,
+            "notice": format_failure_notice(wiki["name"], reason, state_text),
+        }
+    finally:
+        if lock_acquired and disc is not None:
+            _release_tidy_lock(disc, rules)
+
+
+def _run_with_one_retry(fn):
+    try:
+        return fn()
+    except NotionAPIError as exc:
+        if _is_retryable_error(exc):
+            if TIDY_RETRY_WAIT_SECONDS > 0:
+                time.sleep(TIDY_RETRY_WAIT_SECONDS)
+            return fn()
+        raise
+
+
+def cmd_wiki_tidy(args):
+    # Load registry with one retry after 60s if Notion is unreachable
+    try:
+        wikis, _, _ = _run_with_one_retry(lambda: load_wiki_registry(raise_on_error=True))
+    except NotionAPIError as exc:
+        reason = str(exc)
+        state_text = "The live page did not change."
+        _record_tidy_failure("all wikis", reason, stage="before_write", state_text=state_text)
+        notice = format_failure_notice("all wikis", reason, state_text)
+        print(notice, file=sys.stderr)
+        sys.exit(6)
+
+    state = load_tidy_state()
+    local_failed = dict(state.get("failed", {}))
+    had_global_outage = "all wikis" in local_failed
+
+    targets: list[tuple[dict, dict | None]] = []
+    if args.failed:
+        if had_global_outage:
+            # Global outage recorded earlier: retry all wikis and clear "all wikis" only if all pass
+            targets = [(w, local_failed.get(w["name"])) for w in wikis]
+        else:
+            seen_names: set[str] = set()
+            for w in wikis:
+                rec = local_failed.get(w["name"])
+                if rec is None:
+                    try:
+                        disc = discover_local_rules(w, raise_on_error=True)
+                        if disc["rules"].get("tidy_failed"):
+                            rec = get_wiki_failure_record(w["name"], disc["rules"])
+                    except NotionAPIError:
+                        rec = None
+                if rec is not None and w["name"] not in seen_names:
+                    seen_names.add(w["name"])
+                    targets.append((w, rec))
+        if not targets:
+            print("No failed wikis to retry.")
+            return
+    elif args.all:
+        targets = [(w, local_failed.get(w["name"])) for w in wikis]
+    elif args.name:
+        w = resolve_wiki(wikis, args.name)
+        targets = [(w, local_failed.get(w["name"]))]
+    else:
+        print("Error: specify a wiki name, --all, or --failed.", file=sys.stderr)
+        sys.exit(2)
+
+    results = []
+    any_failed = False
+
+    for w, resume_rec in targets:
+        def _attempt(wiki_obj=w, rrec=resume_rec):
+            # Reload latest recorded failure on retry so a mid-trim retry resumes the SAME archive page
+            fresh_rec = load_tidy_state().get("failed", {}).get(wiki_obj["name"]) or rrec
+            res = _run_tidy_single_wiki(wiki_obj, dry_run=args.dry_run, resume_rec=fresh_rec)
+            # If failed due to retryable API error, raise so outer retry wrapper waits 60s and retries once
+            if res["status"] == "failed" and any(
+                tok in res.get("reason", "") for tok in ("Network error", "(429)", "(500)", "(502)", "(503)", "(504)")
+            ):
+                raise NotionAPIError(503, "TIDY", wiki_obj["name"], res["reason"], is_network=("Network error" in res.get("reason", "")))
+            return res
+
+        try:
+            res = _run_with_one_retry(_attempt)
+        except NotionAPIError as exc:
+            st_now = load_tidy_state().get("failed", {}).get(w["name"], {})
+            reason_fb = st_now.get("reason") or str(exc)
+            state_fb = st_now.get("state_text") or "The live page did not change."
+            if not st_now and not args.dry_run:
+                _record_tidy_failure(w["name"], reason_fb, stage="before_write", state_text=state_fb)
+            res = {
+                "name": w["name"],
+                "status": "failed",
+                "reason": reason_fb,
+                "state_text": state_fb,
+                "notice": format_failure_notice(w["name"], reason_fb, state_fb),
+            }
+
+        results.append(res)
+        if res["status"] == "failed":
+            any_failed = True
+
+    if had_global_outage and not any_failed and not args.dry_run and (args.all or args.failed):
+        st_final = load_tidy_state()
+        if "all wikis" in st_final.get("failed", {}):
+            del st_final["failed"]["all wikis"]
+            save_tidy_state(st_final)
+
+    if args.json:
+        print(json.dumps({"failed": any_failed, "results": results}, indent=2, ensure_ascii=False))
+    else:
+        for r in results:
+            if r["status"] == "failed":
+                print(r["notice"])
+                print()
+            elif r["status"] == "skipped":
+                print(f"[SKIP] {r['name']}: {r.get('reason', '')}")
+            else:
+                detail = "; ".join(r.get("actions", [])) or "no changes"
+                print(f"[{r['status'].upper()}] {r['name']}: {detail}")
+
+    if any_failed:
+        sys.exit(6)
+
+
+# ---------------------------------------------------------------------------
+# Consolidation helpers: wiki compare & wiki proposals
+# ---------------------------------------------------------------------------
+
+SHA_RE = re.compile(r"\b(?=[0-9a-f]{7,40}\b)(?:(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])|[0-9a-f]{40})[0-9a-f]{7,40}\b")
+PR_RE = re.compile(r"(?<![A-Za-z0-9_])#\d+\b")
+ISO_DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+AMOUNT_RE = re.compile(
+    r"(?:(?:HK\$|US\$|USD\s*|EUR\s*|HKD\s*|GBP\s*|[$€£¥])\d[\d,]*(?:\.\d+)?(?:[kKmMbBtT]\b)?|"
+    r"\b\d[\d,]*(?:\.\d+)?(?:[kKmMbBtT]\b)?\s*(?:USD|EUR|HKD|GBP|BTC|ETH|USDT)\b|"
+    r"\b\d[\d,]*(?:\.\d+)?%)"
+)
+URL_RE = re.compile(r"(?:https?|notion)://[^\s)\]>\"'`]+")
+
+
+def _load_compare_source(spec: str) -> str:
+    p = Path(spec).expanduser()
+    if p.is_file():
+        return p.read_text(encoding="utf-8")
+    hid = hex32(spec)
+    if len(hid) == 32 and re.fullmatch(r"[0-9a-f]{32}", hid):
+        blocks = _fetch_blocks_tree(hid, raise_on_error=False)
+        return "\n".join(render_blocks(blocks, show_ids=False, max_depth=10))
+    print(f"Error: '{spec}' is neither an existing file nor a valid Notion page ID.", file=sys.stderr)
+    sys.exit(1)
+
+
+def _extract_facts(text: str) -> dict[str, list[str]]:
+    def _uniq(seq):
+        out, seen = [], set()
+        for item in seq:
+            clean = item.rstrip(".,;:")
+            if clean and clean not in seen:
+                seen.add(clean)
+                out.append(clean)
+        return out
+
+    urls = _uniq(URL_RE.findall(text))
+    # Strip URLs before extracting SHAs so hex page IDs inside URLs aren't double-counted as SHAs
+    no_urls = URL_RE.sub(" ", text)
+    shas = [s for s in _uniq(SHA_RE.findall(no_urls)) if len(s) != 32]
+    prs = _uniq(PR_RE.findall(no_urls))
+    dates = _uniq(ISO_DATE_RE.findall(no_urls))
+    amounts = _uniq(AMOUNT_RE.findall(no_urls))
+    return {"shas": shas, "prs": prs, "dates": dates, "amounts": amounts, "urls": urls}
+
+
+def cmd_wiki_compare(args):
+    old_text = _load_compare_source(args.old)
+    new_text = _load_compare_source(args.new)
+    old_facts = _extract_facts(old_text)
+    new_facts = _extract_facts(new_text)
+
+    missing = {}
+    total_missing = 0
+    for cat in ("shas", "prs", "dates", "amounts", "urls"):
+        new_set = set(new_facts[cat])
+        if cat == "shas":
+            miss = [
+                item
+                for item in old_facts[cat]
+                if not any(ns.startswith(item) or item.startswith(ns) for ns in new_set)
+            ]
+        else:
+            miss = [item for item in old_facts[cat] if item not in new_set]
+        missing[cat] = miss
+        total_missing += len(miss)
+
+    result = {"missing_count": total_missing, **missing}
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        if total_missing == 0:
+            print("OK: no SHAs, PR numbers, dates, amounts, or URLs missing.")
+        else:
+            print(f"Missing {total_missing} item(s) from new text:")
+            for cat in ("shas", "prs", "dates", "amounts", "urls"):
+                if missing[cat]:
+                    print(f"  {cat}: {', '.join(missing[cat])}")
+    if total_missing > 0:
+        sys.exit(1)
+
+
+def cmd_wiki_proposals(args):
+    cfg = load_wiki_config()
+    approvers = {hex32(a) for a in cfg.get("approvers", []) if a}
+
+    if args.page:
+        maint_id = hex32(args.page)
+    else:
+        _, _, home_id = load_wiki_registry()
+        if not home_id:
+            print("Error: could not locate Wiki Home parent page; pass --page <id>.", file=sys.stderr)
+            sys.exit(1)
+        home_kids = fetch_children(home_id)
+        maint_id = _find_child_page_id(home_kids, "Maintenance")
+        if not maint_id:
+            if args.json:
+                print("[]")
+            else:
+                print("No Maintenance page found below Wiki Home.")
+            return
+
+    blocks = _fetch_blocks_tree(maint_id, raise_on_error=True)
+    proposals = []
+
+    def _walk_todos(blks: list[dict]):
+        for b in blks:
+            if b.get("type") == "to_do":
+                td = b.get("to_do") or {}
+                checked = bool(td.get("checked"))
+                editor_id = hex32((b.get("last_edited_by") or {}).get("id", ""))
+                approved = checked and bool(approvers) and (editor_id in approvers)
+                reason = ""
+                if checked and not approved:
+                    reason = "checked by user not in approvers" if approvers else "no approvers configured"
+                detail_lines = render_blocks(_block_children_list(b), show_ids=False, max_depth=1)
+                proposals.append(
+                    {
+                        "block_id": hex32(b.get("id", "")),
+                        "text": rich_text_to_str(td.get("rich_text", [])),
+                        "checked": checked,
+                        "last_edited_by": editor_id,
+                        "last_edited_time": b.get("last_edited_time", ""),
+                        "approved": approved,
+                        "reason": reason,
+                        "details": detail_lines,
+                    }
+                )
+            elif _block_children_list(b):
+                _walk_todos(_block_children_list(b))
+
+    _walk_todos(blocks)
+    if args.approved:
+        proposals = [p for p in proposals if p["approved"]]
+
+    if args.json:
+        print(json.dumps(proposals, indent=2, ensure_ascii=False))
+        return
+
+    if not proposals:
+        print("No matching proposals.")
+        return
+    for p in proposals:
+        mark = "APPROVED" if p["approved"] else ("CHECKED-UNAPPROVED" if p["checked"] else "OPEN")
+        extra = f" ({p['reason']})" if p["reason"] else ""
+        print(f"[{mark}] {p['block_id']} | {p['text']}{extra}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -3466,6 +5535,33 @@ def build_parser() -> argparse.ArgumentParser:
     pw_check.add_argument("names", nargs="*", help="Wiki names (default: all wikis)")
     pw_check.add_argument("--json", action="store_true")
     pw_check.set_defaults(func=cmd_wiki_check)
+
+    pw_health = wsub.add_parser("health", help="Read-only budget and hygiene audit across wikis")
+    pw_health.add_argument("names", nargs="*", help="Wiki names to check")
+    pw_health.add_argument("--all", action="store_true", help="Check all wikis (skipping maintenance: off)")
+    pw_health.add_argument("--full", action="store_true", help="Force full page check instead of incremental")
+    pw_health.add_argument("--json", action="store_true")
+    pw_health.set_defaults(func=cmd_wiki_health)
+
+    pw_tidy = wsub.add_parser("tidy", help="Deterministic, verified maintenance for Logs, Indexes, and Archives")
+    pw_tidy.add_argument("name", nargs="?", help="Single wiki name")
+    pw_tidy.add_argument("--all", action="store_true", help="Tidy all eligible wikis")
+    pw_tidy.add_argument("--failed", action="store_true", help="Retry only wikis with recorded tidy failures")
+    pw_tidy.add_argument("--dry-run", action="store_true", help="Print planned repairs with zero Notion writes")
+    pw_tidy.add_argument("--json", action="store_true")
+    pw_tidy.set_defaults(func=cmd_wiki_tidy)
+
+    pw_cmp = wsub.add_parser("compare", help="List SHAs, PRs, dates, amounts, and URLs in old text missing from new text")
+    pw_cmp.add_argument("old", help="Old text file path or Notion page ID")
+    pw_cmp.add_argument("new", help="New text file path or Notion page ID")
+    pw_cmp.add_argument("--json", action="store_true")
+    pw_cmp.set_defaults(func=cmd_wiki_compare)
+
+    pw_prop = wsub.add_parser("proposals", help="Read approval checkboxes on the Maintenance page")
+    pw_prop.add_argument("--approved", action="store_true", help="Show only boxes ticked by a configured approver")
+    pw_prop.add_argument("--page", help="Override Maintenance page ID")
+    pw_prop.add_argument("--json", action="store_true")
+    pw_prop.set_defaults(func=cmd_wiki_proposals)
 
     return parser
 
