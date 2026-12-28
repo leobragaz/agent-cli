@@ -1724,6 +1724,191 @@ class TestStep2HealthTidyAndMaintenance(unittest.TestCase):
         kinds = [i["kind"] for i in json.loads(oh)["wikis"][0]["issues"]]
         self.assertNotIn("missing_index_line", kinds)
 
+    def test_wiki_tidy_rereads_block_before_patch_preserves_concurrent_edit_and_falls_back_when_removed(self):
+        router_id = self.fake.add_page(
+            "38000000000000000000000000000001",
+            "Fee Router",
+            parent_id=self.ids["alpha_land"],
+            blocks=[make_block("38000000000000000000000000000101", "paragraph", "Routes swap fees.")],
+        )
+        vault_id = self.fake.add_page(
+            "38000000000000000000000000000002",
+            "Vault Recovery",
+            parent_id=self.ids["alpha_land"],
+            blocks=[make_block("38000000000000000000000000000102", "paragraph", "Vault recovery spec.")],
+        )
+        ghost_id = self.fake.add_page(
+            "38000000000000000000000000000003",
+            "Ghost Page",
+            parent_id=self.ids["alpha_land"],
+            blocks=[make_block("38000000000000000000000000000103", "paragraph", "Ghost page summary.")],
+        )
+        for pid, title in [(router_id, "Fee Router"), (vault_id, "Vault Recovery"), (ghost_id, "Ghost Page")]:
+            self.fake._register_block(self.ids["alpha_land"], make_block(pid, "child_page", title))
+
+        router_blk_id = "38000000000000000000000000000201"
+        ghost_blk_id = "38000000000000000000000000000202"
+        self.fake._register_block(
+            self.ids["alpha_index"],
+            make_block(router_blk_id, "bulleted_list_item", "Fee Router — old summary"),
+        )
+        self.fake._register_block(
+            self.ids["alpha_index"],
+            make_block(ghost_blk_id, "bulleted_list_item", "Ghost Page — old summary"),
+        )
+        tbl_id = self.fake.add_table(
+            self.ids["alpha_index"],
+            "38000000000000000000000000000300",
+            [
+                ["Page", "Summary"],
+                ["Vault Recovery", "old table note"],
+            ],
+        )
+        row_blk_id = self.fake.children[tbl_id][1]["id"]
+
+        # Simulate another agent editing all three blocks AFTER idx_blocks is read (when tidy_lock is acquired)
+        orig_req = self.fake.request
+        injected = {"done": False}
+
+        def concurrent_edit_req(method, path, body=None, **kw):
+            res = orig_req(method, path, body, **kw)
+            if not injected["done"] and method == "PATCH" and isinstance(body, dict) and "code" in body:
+                injected["done"] = True
+                # 1. Other agent edits trailing text on Fee Router bullet
+                self.fake.blocks[router_blk_id]["bulleted_list_item"]["rich_text"] = [
+                    rt("Fee Router — updated by other agent (PR #99)")
+                ]
+                self.fake.blocks[router_blk_id]["last_edited_time"] = "2026-12-28T11:11:11.000Z"
+                # 2. Other agent edits sibling cell on Vault Recovery table row
+                self.fake.blocks[row_blk_id]["table_row"]["cells"][1] = [rt("table edited by other agent")]
+                self.fake.blocks[row_blk_id]["last_edited_time"] = "2026-12-28T11:11:12.000Z"
+                # 3. Other agent removes Ghost Page title from its bullet completely
+                self.fake.blocks[ghost_blk_id]["bulleted_list_item"]["rich_text"] = [
+                    rt("Unrelated Topic — replaced by other agent")
+                ]
+                self.fake.blocks[ghost_blk_id]["last_edited_time"] = "2026-12-28T11:11:13.000Z"
+            return res
+
+        with mock.patch.object(self.fake, "request", side_effect=concurrent_edit_req):
+            c1, o1, e1 = run_cli(self.fake, ["wiki", "tidy", "Alpha Wiki"], env=self.env)
+        self.assertEqual(c1, 0, o1 + e1)
+
+        # Fee Router bullet links router_id AND keeps the concurrent edit
+        router_blk = self.fake.blocks[router_blk_id]
+        self.assertEqual(nc._extract_all_page_ids_from_blocks([router_blk]), [router_id])
+        self.assertIn("updated by other agent (PR #99)", nc._block_plain_text(router_blk))
+
+        # Vault Recovery row links vault_id AND keeps the other agent's sibling cell edit
+        row_blk = self.fake.blocks[row_blk_id]
+        self.assertEqual(nc._extract_all_page_ids_from_blocks([row_blk]), [vault_id])
+        self.assertEqual(nc.rich_text_to_str(row_blk["table_row"]["cells"][1]), "table edited by other agent")
+
+        # Ghost Page bullet stays untouched (no link added), and Ghost Page gets a new Index line
+        ghost_blk = self.fake.blocks[ghost_blk_id]
+        self.assertEqual(nc._extract_all_page_ids_from_blocks([ghost_blk]), [])
+        self.assertEqual(nc._block_plain_text(ghost_blk), "Unrelated Topic — replaced by other agent")
+        all_idx_ids = nc._extract_all_page_ids_from_blocks(
+            [b for b in self.fake.children[self.ids["alpha_index"]] if not b.get("archived")]
+        )
+        self.assertIn(ghost_id, all_idx_ids)
+
+    def test_wiki_tidy_only_links_exact_cell_or_entry_start_never_mid_sentence_or_linked_entry(self):
+        adr4_id = self.fake.add_page("39000000000000000000000000000001", "ADR-004 — Protections", parent_id=self.ids["alpha_land"])
+        build_id = self.fake.add_page(
+            "39000000000000000000000000000002",
+            "Build",
+            parent_id=self.ids["alpha_land"],
+            blocks=[make_block("39000000000000000000000000000102", "paragraph", "Build system reference.")],
+        )
+        vault_id = self.fake.add_page(
+            "39000000000000000000000000000003",
+            "Vault",
+            parent_id=self.ids["alpha_land"],
+            blocks=[make_block("39000000000000000000000000000103", "paragraph", "Vault architecture.")],
+        )
+        colon_id = self.fake.add_page("39000000000000000000000000000004", "Deploy", parent_id=self.ids["alpha_land"])
+        exact_a_id = self.fake.add_page("39000000000000000000000000000005", "Alpha Spec", parent_id=self.ids["alpha_land"])
+        exact_b_id = self.fake.add_page("39000000000000000000000000000006", "Beta Spec", parent_id=self.ids["alpha_land"])
+
+        for pid, title in [
+            (adr4_id, "ADR-004 — Protections"),
+            (build_id, "Build"),
+            (vault_id, "Vault"),
+            (colon_id, "Deploy"),
+            (exact_a_id, "Alpha Spec"),
+            (exact_b_id, "Beta Spec"),
+        ]:
+            self.fake._register_block(self.ids["alpha_land"], make_block(pid, "child_page", title))
+
+        # Mid-sentence paragraph ("build"), non-separator bullet ("Build a ..."), and already-linked ADR-004 line & row
+        p_build_id = "39000000000000000000000000000201"
+        b_build_id = "39000000000000000000000000000202"
+        b_adr4_id = "39000000000000000000000000000203"
+        p_colon_id = "39000000000000000000000000000204"
+        self.fake._register_block(
+            self.ids["alpha_index"],
+            make_block(p_build_id, "paragraph", "Read this before you build or deploy"),
+        )
+        self.fake._register_block(
+            self.ids["alpha_index"],
+            make_block(b_build_id, "bulleted_list_item", "Build a new worker pipeline"),
+        )
+        self.fake._register_block(
+            self.ids["alpha_index"],
+            make_block(
+                b_adr4_id,
+                "bulleted_list_item",
+                rich_text=[rt("ADR-004 — Protections", mention_page=adr4_id), rt(" — vault fee and clawback scope")],
+            ),
+        )
+        # Valid entry-start paragraph with ":" separator
+        self.fake._register_block(
+            self.ids["alpha_index"],
+            make_block(p_colon_id, "paragraph", "Deploy: step-by-step release guide"),
+        )
+        # Table with (1) already-linked ADR-004 row whose sibling cell is "Vault", (2) partial cell text, and (3) two exact plain-text titles in one row
+        tbl_id = self.fake.add_table(
+            self.ids["alpha_index"],
+            "39000000000000000000000000000300",
+            [
+                ["Col A", "Col B", "Notes"],
+                [[rt("ADR-004 — Protections", mention_page=adr4_id)], [rt("Vault")], [rt("Existing linked entry")]],
+                [[rt("Notes on Build")], [rt("Overview of Vault")], [rt("Not exact full cell")]],
+                [[rt("Alpha Spec")], [rt("Beta Spec")], [rt("Two exact titles in one row")]],
+            ],
+        )
+        initial_top_count = len(self.fake.children[self.ids["alpha_index"]])
+
+        c1, o1, e1 = run_cli(self.fake, ["wiki", "tidy", "Alpha Wiki"], env=self.env)
+        self.assertEqual(c1, 0, o1 + e1)
+        self.assertIn("linked 3", o1)  # Deploy + Alpha Spec + Beta Spec
+        self.assertIn("added 2", o1)   # Build + Vault
+
+        # Mid-sentence paragraph, non-separator bullet, and linked ADR-004 line must be UNCHANGED
+        self.assertEqual(nc._extract_all_page_ids_from_blocks([self.fake.blocks[p_build_id]]), [])
+        self.assertEqual(nc._block_plain_text(self.fake.blocks[p_build_id]), "Read this before you build or deploy")
+        self.assertEqual(nc._extract_all_page_ids_from_blocks([self.fake.blocks[b_build_id]]), [])
+        self.assertEqual(nc._block_plain_text(self.fake.blocks[b_build_id]), "Build a new worker pipeline")
+        self.assertEqual(nc._extract_all_page_ids_from_blocks([self.fake.blocks[b_adr4_id]]), [adr4_id])
+        self.assertIn("vault fee and clawback scope", nc._block_plain_text(self.fake.blocks[b_adr4_id]))
+
+        # Table rows 1 and 2 must be UNCHANGED; row 3 must have BOTH exact titles linked
+        rows = [b for b in self.fake.children[tbl_id] if not b.get("archived")]
+        self.assertEqual(nc._extract_all_page_ids_from_blocks([rows[1]]), [adr4_id])
+        self.assertEqual(nc.rich_text_to_str(rows[1]["table_row"]["cells"][1]), "Vault")
+        self.assertEqual(nc._extract_all_page_ids_from_blocks([rows[2]]), [])
+        self.assertEqual(nc._extract_all_page_ids_from_blocks([rows[3]]), [exact_a_id, exact_b_id])
+
+        # Entry-start paragraph with ":" linked Deploy
+        self.assertEqual(nc._extract_all_page_ids_from_blocks([self.fake.blocks[p_colon_id]]), [colon_id])
+
+        # Build and Vault each received their own new Index line
+        top_blocks = [b for b in self.fake.children[self.ids["alpha_index"]] if not b.get("archived")]
+        self.assertEqual(len(top_blocks), initial_top_count + 2)
+        all_top_ids = nc._extract_all_page_ids_from_blocks(top_blocks)
+        self.assertIn(build_id, all_top_ids)
+        self.assertIn(vault_id, all_top_ids)
+
     def test_wiki_health_60_day_rule_exempts_session_decision_plan_archive_keeps_concept_component_runbook(self):
         old_ts = "2026-08-01T10:00:00.000Z"  # >140 days before 2026-12-28
         self.fake.children[self.ids["alpha_index"]] = []
