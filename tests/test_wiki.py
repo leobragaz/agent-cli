@@ -383,6 +383,8 @@ class FakeNotion:
                             if isinstance(cell, list):
                                 _norm_rt(cell)
                     blk[btype][k] = v
+                self._seq += 1
+                blk["last_edited_time"] = f"2026-12-28T10:{(self._seq // 60) % 60:02d}:{self._seq % 60:02d}.000Z"
             return json.loads(json.dumps(blk))
 
         if method == "DELETE" and clean_path.startswith("/blocks/"):
@@ -1655,6 +1657,73 @@ class TestStep2HealthTidyAndMaintenance(unittest.TestCase):
         kinds = [i["kind"] for i in json.loads(oh)["wikis"][0]["issues"]]
         self.assertNotIn("missing_index_line", kinds)
 
+    def test_wiki_tidy_plain_text_edge_cases_timestamps_toggle_heading_prefix_and_empty_cells(self):
+        # 1. Shorter prefix title ("Vault") registered BEFORE longer title ("Vault Recovery"),
+        #    plus two pages in the same table row with an empty cell [], plus a page inside a toggleable heading,
+        #    plus 12 plain-text session pages so Repair 3 PATCHes a session bullet before Repair 4 deletes it!
+        vault_short = self.fake.add_page("37000000000000000000000000000001", "Vault", parent_id=self.ids["alpha_land"])
+        vault_long = self.fake.add_page("37000000000000000000000000000002", "Vault Recovery", parent_id=self.ids["alpha_land"])
+        toggle_pg = self.fake.add_page("37000000000000000000000000000003", "Hidden Runbook", parent_id=self.ids["alpha_land"])
+        self.fake._register_block(self.ids["alpha_land"], make_block(vault_short, "child_page", "Vault"))
+        self.fake._register_block(self.ids["alpha_land"], make_block(vault_long, "child_page", "Vault Recovery"))
+        self.fake._register_block(self.ids["alpha_land"], make_block(toggle_pg, "child_page", "Hidden Runbook"))
+
+        tbl_id = self.fake.add_table(
+            self.ids["alpha_index"],
+            "37000000000000000000000000000100",
+            [
+                ["Primary", "Related", "Notes"],
+                [[rt("Vault Recovery")], [rt("Vault")], []],
+            ],
+        )
+        # Toggleable heading containing plain-text Hidden Runbook
+        tog_hdr = make_block(
+            "37000000000000000000000000000200",
+            "heading_2",
+            "Runbooks",
+            extra={"is_toggleable": True, "children": [
+                make_block("37000000000000000000000000000201", "bulleted_list_item", "Hidden Runbook — deploy steps"),
+            ]},
+        )
+        self.fake._register_block(self.ids["alpha_index"], tog_hdr)
+
+        # 12 plain-text session child pages under Sessions (Repair 3 links, then Repair 4 must delete 2 oldest cleanly!)
+        sess_folder = self.fake.add_page("37000000000000000000000000000300", "Sessions", parent_id=self.ids["alpha_land"])
+        self.fake._register_block(self.ids["alpha_land"], make_block(sess_folder, "child_page", "Sessions"))
+        self.fake._register_block(self.ids["alpha_index"], make_block("37000000000000000000000000000310", "heading_2", "Sessions"))
+        for idx in range(12):
+            spid = f"3700000000000000000000000001{idx:04d}"
+            stitle = f"2026-12-{28 - idx:02d} — Session {idx}"
+            self.fake.add_page(spid, stitle, parent_id=sess_folder)
+            self.fake._register_block(sess_folder, make_block(spid, "child_page", stitle))
+            self.fake._register_block(
+                self.ids["alpha_index"],
+                make_block(f"3700000000000000000000000002{idx:04d}", "bulleted_list_item", stitle),
+            )
+
+        c1, o1, e1 = run_cli(self.fake, ["wiki", "tidy", "Alpha Wiki"], env=self.env)
+        self.assertEqual(c1, 0, o1 + e1)
+        self.assertIn("linked 15", o1)
+        self.assertIn("moved 2 older session line(s)", o1)
+
+        # Both cells in same table row linked to their exact pages; empty cell stayed []
+        row1 = [b for b in self.fake.children[tbl_id] if not b.get("archived")][1]
+        self.assertEqual(nc._extract_all_page_ids_from_blocks([row1]), [vault_long, vault_short])
+        self.assertEqual(row1["table_row"]["cells"][2], [])
+
+        # Pass 2 MUST be [CLEAN] with zero writes (proving updated last_edited_time let Repair 4 delete!)
+        self.fake.calls.clear()
+        c2, o2, e2 = run_cli(self.fake, ["wiki", "tidy", "Alpha Wiki"], env=self.env)
+        self.assertEqual(c2, 0, o2 + e2)
+        self.assertIn("[CLEAN]", o2)
+        self.assertEqual([m for m, _, _ in self.fake.calls if m in ("POST", "PATCH", "DELETE")], [])
+
+        # wiki health sees toggleable heading link -> zero missing_index_line
+        ch, oh, eh = run_cli(self.fake, ["wiki", "health", "Alpha Wiki", "--full", "--json"], env=self.env)
+        self.assertEqual(ch, 0, oh + eh)
+        kinds = [i["kind"] for i in json.loads(oh)["wikis"][0]["issues"]]
+        self.assertNotIn("missing_index_line", kinds)
+
     def test_wiki_health_60_day_rule_exempts_session_decision_plan_archive_keeps_concept_component_runbook(self):
         old_ts = "2026-08-01T10:00:00.000Z"  # >140 days before 2026-12-28
         self.fake.children[self.ids["alpha_index"]] = []
@@ -1664,6 +1733,10 @@ class TestStep2HealthTidyAndMaintenance(unittest.TestCase):
             ("36000000000000000000000000000001", "Core Concept", "*Type: Concept · Maintainer: Leo · Status: Current*", "Concepts"),
             ("36000000000000000000000000000002", "Scanner Service", "*Type: Component · Maintainer: Leo · Status: Current*", "Components"),
             ("36000000000000000000000000000003", "Deploy Procedure", "*Type: Runbook · Maintainer: Leo · Status: Current*", "Runbooks"),
+            ("36000000000000000000000000000004", "Archive Pipeline", "*Type: Component · Status: Current*", "Components"),
+            ("36000000000000000000000000000005", "Session Manager", "*Type: Component — Session Manager · Status: Current*", "Components"),
+            ("36000000000000000000000000000006", "Disaster Recovery Plan", "*Status: Current*", "Runbooks"),
+            ("36000000000000000000000000000007", "Token Auth", "*Status: Current*\nSupported token type: session cookie", "Components"),
         ]
         # Pages that MUST be exempt from the 60-day rule
         exempt_specs = [
