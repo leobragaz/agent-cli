@@ -57,12 +57,21 @@ for src in "${TOOLS[@]}"; do
   "$src" --help >/dev/null
 done
 
+if [ -d "$ROOT/src" ]; then
+  python3 -m compileall -q "$ROOT/src"
+fi
+
 if [ "$CHECK_ONLY" -eq 1 ]; then
   echo "OK: validated ${#TOOLS[@]} tool(s) in $ROOT/bin"
   exit 0
 fi
 
 mkdir -p "$DEST"
+if [ "$MODE" = "copy" ] && [ -d "$ROOT/src" ]; then
+  SRC_TARGET="$(cd "$DEST/.." && pwd)/src"
+  mkdir -p "$SRC_TARGET"
+  cp -R "$ROOT/src/." "$SRC_TARGET/"
+fi
 for src in "${TOOLS[@]}"; do
   name="$(basename "$src")"
   target="$DEST/$name"

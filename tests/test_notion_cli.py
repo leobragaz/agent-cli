@@ -1,6 +1,5 @@
-import importlib.machinery
-import importlib.util
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,13 +7,11 @@ from unittest import mock
 
 
 def load_notion_cli():
-    script_path = Path(__file__).resolve().parents[1] / "bin" / "notion-cli"
-    loader = importlib.machinery.SourceFileLoader("notion_cli", str(script_path))
-    spec = importlib.util.spec_from_loader("notion_cli", loader)
-    module = importlib.util.module_from_spec(spec)
-    assert spec and spec.loader
-    spec.loader.exec_module(module)
-    return module
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+    import notion_cli
+    return notion_cli
 
 
 nc = load_notion_cli()
