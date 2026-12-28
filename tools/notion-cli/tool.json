@@ -1,7 +1,8 @@
 {
   "id": "notion-cli",
   "summary": "Zero-MCP Notion API CLI for pages, databases, blocks, properties, comments, and federated wikis.",
-  "version": "1.0.0",
+  "version": "1.1.0",
+  "files_sha256": "3d5f072065e915e49eaa1454b6fd345b021a000d974fc3b3f49d6cb61fea6fe2",
   "bin": "bin/notion-cli",
   "entry_module": "notion_cli.cli",
   "entry_func": "main",
@@ -16,14 +17,15 @@
     }
   ],
   "docs": [
+    "docs/setup.md",
     "docs/notion-cli.md"
   ],
   "required_python": "3.9",
   "instructions": "Use `notion-cli` (and the `wiki` skill for Notion wikis) for Notion reads, writes, checks, and maintenance. Do not use Notion MCP servers or raw curl.",
   "setup_steps": [
     "Store your Notion token in macOS Keychain: security add-generic-password -U -a \"$USER\" -s \"NOTION_TOKEN\" -w",
-    "Or create ~/.config/notion-cli/env (chmod 600) with NOTION_TOKEN=<your-token>",
-    "Verify connectivity: notion-cli auth-check"
+    "Or store NOTION_TOKEN in ~/.config/notion-cli/env (chmod 600); see docs/setup.md",
+    "Ensure ~/.local/bin is on PATH, then verify: notion-cli auth-check"
   ],
   "check_command": [
     "auth-check"

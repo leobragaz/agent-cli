@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import contextlib
 import io
 import json
@@ -1912,9 +1914,9 @@ class TestStep2HealthTidyAndMaintenance(unittest.TestCase):
 
         # Pages that MUST still trigger current_page_stale (>60 days)
         keep_specs = [
-            ("36000000000000000000000000000001", "Core Concept", "*Type: Concept · Maintainer: Leo · Status: Current*", "Concepts"),
-            ("36000000000000000000000000000002", "Scanner Service", "*Type: Component · Maintainer: Leo · Status: Current*", "Components"),
-            ("36000000000000000000000000000003", "Deploy Procedure", "*Type: Runbook · Maintainer: Leo · Status: Current*", "Runbooks"),
+            ("36000000000000000000000000000001", "Core Concept", "*Type: Concept · Maintainer: Alex · Status: Current*", "Concepts"),
+            ("36000000000000000000000000000002", "Scanner Service", "*Type: Component · Maintainer: Alex · Status: Current*", "Components"),
+            ("36000000000000000000000000000003", "Deploy Procedure", "*Type: Runbook · Maintainer: Alex · Status: Current*", "Runbooks"),
             ("36000000000000000000000000000004", "Archive Pipeline", "*Type: Component · Status: Current*", "Components"),
             ("36000000000000000000000000000005", "Session Manager", "*Type: Component — Session Manager · Status: Current*", "Components"),
             ("36000000000000000000000000000006", "Disaster Recovery Plan", "*Status: Current*", "Runbooks"),
@@ -1922,10 +1924,10 @@ class TestStep2HealthTidyAndMaintenance(unittest.TestCase):
         ]
         # Pages that MUST be exempt from the 60-day rule
         exempt_specs = [
-            ("36000000000000000000000000000011", "2026-08-01 — Launch Session", "*Type: Session · Maintainer: Leo · Status: Current*", "Sessions"),
-            ("36000000000000000000000000000012", "ADR-001 — Fee model", "*Type: Decision · Maintainer: Leo · Status: Current*", "Decisions"),
-            ("36000000000000000000000000000013", "Migration Plan v1", "*Type: Plan · Maintainer: Leo · Status: Current*", "Plans"),
-            ("36000000000000000000000000000014", "Legacy Notes Snapshot", "*Type: Archive · Maintainer: Leo · Status: Current*", "Archive"),
+            ("36000000000000000000000000000011", "2026-08-01 — Launch Session", "*Type: Session · Maintainer: Alex · Status: Current*", "Sessions"),
+            ("36000000000000000000000000000012", "ADR-001 — Fee model", "*Type: Decision · Maintainer: Alex · Status: Current*", "Decisions"),
+            ("36000000000000000000000000000013", "Migration Plan v1", "*Type: Plan · Maintainer: Alex · Status: Current*", "Plans"),
+            ("36000000000000000000000000000014", "Legacy Notes Snapshot", "*Type: Archive · Maintainer: Alex · Status: Current*", "Archive"),
             ("36000000000000000000000000000015", "ADR-002 — Untyped Decision", "*Status: Current*", "Decisions"),
             ("36000000000000000000000000000016", "Q3 Rollout Plan", "*Status: Current*", "Overview"),
             ("36000000000000000000000000000017", "2026-07-15 — Untyped Retro", "*Status: Current*", "Sessions"),

@@ -33,7 +33,7 @@
       "id": "codex",
       "label": "Codex CLI",
       "detect": "~/.codex",
-      "skills_dir": "~/.codex/skills",
+      "skills_dir": "~/.agents/skills",
       "instructions_file": "~/.codex/AGENTS.md"
     }
   ],

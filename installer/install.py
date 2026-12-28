@@ -24,6 +24,7 @@ REQUIRED_TOOL_KEYS = (
     "id",
     "summary",
     "version",
+    "files_sha256",
     "bin",
     "files",
     "skills",
@@ -83,6 +84,31 @@ def hash_directory(root: Path) -> dict[str, str]:
                 rel = full.relative_to(root).as_posix()
                 out[rel] = sha256_file(full)
     return out
+
+
+def hash_tool_files(repo_root: Path, tool: dict[str, Any], *, with_skills: bool = False) -> dict[str, str]:
+    """Return {relative_posix_path: sha256} for tool['files'], and for its bundled skills if asked."""
+    out: dict[str, str] = {}
+    rels = list(tool["files"])
+    if with_skills:
+        rels += [sk["path"] for sk in tool.get("skills", [])]
+    for rel in rels:
+        target = repo_root / rel
+        rel_posix = Path(rel).as_posix()
+        if target.is_file() and not target.is_symlink():
+            out[rel_posix] = sha256_file(target)
+        elif target.is_dir() and not target.is_symlink():
+            for sub_rel, digest in hash_directory(target).items():
+                out[f"{rel_posix}/{sub_rel}"] = digest
+    return dict(sorted(out.items()))
+
+
+def compute_files_hash(file_hashes: dict[str, str]) -> str:
+    """Compute one deterministic SHA-256 digest over a {rel_path: sha256} map."""
+    h = hashlib.sha256()
+    for rel in sorted(file_hashes):
+        h.update(f"{rel}\0{file_hashes[rel]}\n".encode("utf-8"))
+    return h.hexdigest()
 
 
 def atomic_write_text(path: Path, text: str, mode: int | None = None, *, follow_symlink: bool = False) -> None:
@@ -290,12 +316,29 @@ def save_installed_state(share_dir: Path, state: dict[str, Any]) -> None:
     atomic_write_text(state_path, json.dumps(state, indent=2, sort_keys=True) + "\n")
 
 
+def _is_managed_launcher(path: Path) -> bool:
+    if not path.is_file() or path.is_symlink():
+        return False
+    try:
+        head = path.read_bytes()[:512]
+    except OSError:
+        return False
+    return b"Managed by agent-cli." in head
+
+
 def detect_legacy_binary(tool: dict[str, Any], dest: Path, state: dict[str, Any]) -> bool:
     tid = tool["id"]
     if tid in state.get("tools", {}):
         return False
     launcher = dest / tid
-    return launcher.exists() and not launcher.is_symlink() and launcher.is_file()
+    return launcher.exists() and not launcher.is_symlink() and launcher.is_file() and not _is_managed_launcher(launcher)
+
+
+def _has_interrupted_legacy_backup(tool: dict[str, Any], share_dir: Path, state: dict[str, Any]) -> bool:
+    tid = tool["id"]
+    if tid in state.get("tools", {}):
+        return False
+    return (share_dir / tid / "legacy-backup" / tid).is_file()
 
 
 def generate_launcher_script(tool: dict[str, Any], version_dir: Path) -> str:
@@ -387,6 +430,52 @@ def validate_tool_source(repo_root: Path, tool: dict[str, Any]) -> None:
     if help_res.returncode != 0:
         raise RuntimeError(f"Help check failed for {bin_path}: {help_res.stderr.strip()}")
 
+    actual_hash = compute_files_hash(hash_tool_files(repo_root, tool, with_skills=True))
+    recorded_hash = str(tool.get("files_sha256") or "").strip()
+    if recorded_hash != actual_hash:
+        raise RuntimeError(
+            f"Tool '{tool['id']}' files changed without updating manifest "
+            f"(files_sha256 is {recorded_hash!r}, repo files hash to {actual_hash!r}). "
+            f"Bump 'version' and update 'files_sha256' in tools/{tool['id']}/tool.json."
+        )
+
+    _check_git_version_bump(repo_root, tool, actual_hash)
+
+
+def _check_git_version_bump(repo_root: Path, tool: dict[str, Any], actual_hash: str) -> None:
+    """Fail if tool files differ from git merge-base origin/main while version stayed the same."""
+    if not (repo_root / ".git").exists():
+        return
+    mb = subprocess.run(
+        ["git", "-C", str(repo_root), "merge-base", "HEAD", "origin/main"],
+        capture_output=True,
+        text=True,
+    )
+    if mb.returncode != 0:
+        return
+    base_sha = mb.stdout.strip()
+    if not base_sha:
+        return
+    rel_manifest = f"tools/{tool['id']}/tool.json"
+    show = subprocess.run(
+        ["git", "-C", str(repo_root), "show", f"{base_sha}:{rel_manifest}"],
+        capture_output=True,
+        text=True,
+    )
+    if show.returncode != 0:
+        return
+    try:
+        base_manifest = json.loads(show.stdout)
+    except json.JSONDecodeError:
+        return
+    base_hash = str(base_manifest.get("files_sha256") or "").strip()
+    base_ver = str(base_manifest.get("version") or "").strip()
+    cur_ver = str(tool.get("version") or "").strip()
+    if base_hash and base_ver == cur_ver and base_hash != actual_hash:
+        raise RuntimeError(
+            f"Tool '{tool['id']}' files changed since origin/main without bumping 'version' (still {cur_ver})."
+        )
+
 
 def _has_restorable_version(tool_share: Path, prev_rec: dict[str, Any] | None, target_ver: str) -> str | None:
     if not prev_rec:
@@ -441,6 +530,36 @@ def _restore_path_state(path: Path, snap: tuple[str, Any]) -> None:
             path.unlink()
 
 
+def _resolve_legacy_backup(
+    tool: dict[str, Any],
+    dest: Path,
+    tool_share: Path,
+    state: dict[str, Any],
+    prev_rec: dict[str, Any] | None,
+    version: str,
+) -> tuple[str | None, str | None]:
+    tid = tool["id"]
+    launcher = dest / tid
+    legacy_dst = tool_share / "legacy-backup" / tid
+    previous_version = _has_restorable_version(tool_share, prev_rec, version)
+    legacy_backup_file = prev_rec.get("legacy_backup_file") if prev_rec else None
+
+    if prev_rec is not None:
+        return previous_version, legacy_backup_file
+
+    if detect_legacy_binary(tool, dest, state):
+        # Never overwrite an existing legacy backup: a different original gets its own file.
+        digest = sha256_file(launcher)
+        if legacy_dst.is_file() and sha256_file(legacy_dst) != digest:
+            legacy_dst = legacy_dst.with_name(f"{tid}.{digest[:12]}")
+        if not legacy_dst.is_file():
+            atomic_copy_file(launcher, legacy_dst)
+    if legacy_dst.is_file():
+        # Also covers a first upgrade that stopped after it replaced the launcher.
+        return "legacy-backup", str(legacy_dst)
+    return previous_version, legacy_backup_file
+
+
 def install_tool_binary(
     repo_root: Path,
     tool: dict[str, Any],
@@ -467,15 +586,9 @@ def install_tool_binary(
         if pre_chk.returncode != 0:
             raise RuntimeError(f"Tool '{tid}' failed --help before linking: {pre_chk.stderr.strip()}")
 
-        previous_version = _has_restorable_version(tool_share, prev_rec, version)
-        legacy_backup_file = prev_rec.get("legacy_backup_file") if prev_rec else None
-        if prev_rec is None and detect_legacy_binary(tool, dest, state):
-            legacy_dir = tool_share / "legacy-backup"
-            legacy_dir.mkdir(parents=True, exist_ok=True)
-            legacy_dst = legacy_dir / tid
-            atomic_copy_file(launcher, legacy_dst, mode=0o755)
-            previous_version = "legacy-backup"
-            legacy_backup_file = str(legacy_dst)
+        previous_version, legacy_backup_file = _resolve_legacy_backup(
+            tool, dest, tool_share, state, prev_rec, version
+        )
 
         launcher_snap = _snapshot_path_state(launcher)
         atomic_symlink(str(src_bin), launcher)
@@ -484,12 +597,14 @@ def install_tool_binary(
             _restore_path_state(launcher, launcher_snap)
             raise RuntimeError(f"Installed symlink failed --help: {res.stderr.strip()}")
 
+        repo_files = hash_tool_files(repo_root, tool)
         state["tools"][tid] = {
             "id": tid,
             "version": version,
             "mode": "link",
             "launcher": str(launcher),
             "target": str(src_bin),
+            "files_sha256": compute_files_hash(repo_files),
             "previous_version": previous_version,
             "legacy_backup_file": legacy_backup_file,
             "entry_module": tool.get("entry_module"),
@@ -536,15 +651,9 @@ def install_tool_binary(
             staged_launcher.unlink()
 
         # Back up unmanaged legacy single-file binary if upgrading for the first time
-        previous_version = _has_restorable_version(tool_share, prev_rec, version)
-        legacy_backup_file = prev_rec.get("legacy_backup_file") if prev_rec else None
-        if prev_rec is None and detect_legacy_binary(tool, dest, state):
-            legacy_dir = tool_share / "legacy-backup"
-            legacy_dir.mkdir(parents=True, exist_ok=True)
-            legacy_dst = legacy_dir / tid
-            atomic_copy_file(launcher, legacy_dst, mode=0o755)
-            previous_version = "legacy-backup"
-            legacy_backup_file = str(legacy_dst)
+        previous_version, legacy_backup_file = _resolve_legacy_backup(
+            tool, dest, tool_share, state, prev_rec, version
+        )
 
         # Snapshot live state so any live_chk failure restores prior install cleanly
         current_link = tool_share / "current"
@@ -587,6 +696,7 @@ def install_tool_binary(
             "launcher_sha256": sha256_file(launcher),
             "version_dir": str(ver_dir),
             "files": files_hashes,
+            "files_sha256": compute_files_hash(files_hashes),
             "previous_version": previous_version,
             "legacy_backup_file": legacy_backup_file,
             "entry_module": tool.get("entry_module"),
@@ -756,6 +866,42 @@ def copy_skill_safely(
     }
 
 
+def _same_path(a: str | Path, b: str | Path) -> bool:
+    return os.path.realpath(a) == os.path.realpath(b)
+
+
+def claim_skill_record(
+    state: dict[str, Any], agent_id: str, skill_name: str, tool_id: str, dest_dir: Path
+) -> str | None:
+    """Make this agent's record match dest_dir. Return a message if an old copy was handled.
+
+    - The agent's folder moved: remove the old copy if it is unchanged, or keep it if it was edited.
+    - Another agent-cli record owns dest_dir: move that record here, so that updates continue.
+    """
+    skills_rec = state["agents"][agent_id].setdefault("skills", {})
+    rec = skills_rec.get(skill_name)
+    message = None
+    if rec and rec.get("tool") == tool_id and not _same_path(rec["path"], dest_dir):
+        del skills_rec[skill_name]
+        old = Path(rec["path"])
+        if old.is_dir() and not old.is_symlink() and hash_directory(old) == rec.get("files", {}):
+            shutil.rmtree(old)
+            message = f"Removed old copy of skill {skill_name} ({old})"
+        elif old.exists() or old.is_symlink():
+            message = f"Kept modified skill '{skill_name}' in the old folder ({old}); not deleted."
+    if skill_name not in skills_rec:
+        for other_id, other in list(state["agents"].items()):
+            other_rec = other.get("skills", {}).get(skill_name)
+            if other_id == agent_id or not other_rec or other_rec.get("tool") != tool_id:
+                continue
+            if _same_path(other_rec["path"], dest_dir):
+                skills_rec[skill_name] = other["skills"].pop(skill_name)
+                if not other.get("skills") and not other.get("blocks"):
+                    del state["agents"][other_id]
+                break
+    return message
+
+
 def wire_tool_for_agent(
     repo_root: Path,
     share_dir: Path,
@@ -784,6 +930,9 @@ def wire_tool_for_agent(
     for sk in tool.get("skills", []):
         sk_name = sk["name"]
         sk_src = repo_root / sk["path"]
+        moved = claim_skill_record(state, aid, sk_name, tid, skills_dir / sk_name)
+        if moved:
+            print(moved)
         res = copy_skill_safely(sk_src, skills_dir / sk_name, sk_name, tid, aid, agent_state)
         skill_results.append(res)
 
@@ -813,6 +962,7 @@ def copy_skills_to_dir(repo_root: Path, tool: dict[str, Any], skills_dir: Path, 
     for sk in tool.get("skills", []):
         sk_name = sk["name"]
         sk_src = repo_root / sk["path"]
+        claim_skill_record(state, aid, sk_name, tool["id"], sk_root / sk_name)
         results.append(copy_skill_safely(sk_src, sk_root / sk_name, sk_name, tool["id"], aid, agent_state))
     return results
 
@@ -848,6 +998,19 @@ def run_tool_check(tool: dict[str, Any], launcher: Path) -> dict[str, Any]:
     }
 
 
+def skills_need_update(repo_root: Path, tool: dict[str, Any], state: dict[str, Any]) -> bool:
+    """True if a managed skill copy that the user did not edit differs from the repo."""
+    for sk in tool.get("skills", []):
+        repo_hashes = hash_directory(repo_root / sk["path"])
+        for arec in state["agents"].values():
+            rec = arec.get("skills", {}).get(sk["name"])
+            if not rec or rec.get("tool") != tool["id"] or rec.get("files", {}) == repo_hashes:
+                continue
+            if hash_directory(Path(rec["path"])) == rec.get("files", {}):
+                return True
+    return False
+
+
 def build_plan(repo_root: Path, dest: Path, share_dir: Path) -> dict[str, Any]:
     tools = load_tools(repo_root)
     detected_agents, _known, custom_spec = discover_agents(repo_root)
@@ -858,10 +1021,27 @@ def build_plan(repo_root: Path, dest: Path, share_dir: Path) -> dict[str, Any]:
     for t in tools:
         tid = t["id"]
         rec = state["tools"].get(tid)
-        legacy = detect_legacy_binary(t, dest, state)
+        legacy = detect_legacy_binary(t, dest, state) or _has_interrupted_legacy_backup(t, share_dir, state)
         installed = rec is not None or legacy
         inst_ver = rec.get("version") if rec else ("legacy" if legacy else None)
-        update_avail = installed and inst_ver != t["version"]
+        repo_files = hash_tool_files(repo_root, t)
+        files_differ = False
+        if rec is not None:
+            if rec.get("mode") == "copy":
+                vdir_raw = rec.get("version_dir")
+                vdir = Path(vdir_raw) if vdir_raw else None
+                if vdir and vdir.is_dir():
+                    files_differ = hash_directory(vdir) != repo_files
+                else:
+                    files_differ = True
+            elif rec.get("mode") == "link":
+                files_differ = Path(rec.get("target", "")) != (repo_root / t["bin"]).resolve()
+            else:
+                files_differ = True
+        elif legacy:
+            files_differ = True
+        files_differ = files_differ or skills_need_update(repo_root, t, state)
+        update_avail = installed and (inst_ver != t["version"] or files_differ)
         tools_out.append(
             {
                 "id": tid,
@@ -873,12 +1053,16 @@ def build_plan(repo_root: Path, dest: Path, share_dir: Path) -> dict[str, Any]:
                 "installed": installed,
                 "installed_version": inst_ver,
                 "legacy_detected": legacy,
+                "files_differ": files_differ,
                 "update_available": update_avail,
                 "setup_steps": t.get("setup_steps", []),
                 "check_command": t.get("check_command", []),
             }
         )
-        marker = f" (installed: {inst_ver})" if installed else ""
+        if installed:
+            marker = f" (installed: {inst_ver}, update available)" if update_avail else f" (installed: {inst_ver})"
+        else:
+            marker = ""
         q1_options.append(
             {
                 "id": tid,
@@ -890,7 +1074,14 @@ def build_plan(repo_root: Path, dest: Path, share_dir: Path) -> dict[str, Any]:
 
     if len(tools) == 1:
         t0 = tools_out[0]
-        marker = f" (installed: {t0['installed_version']})" if t0["installed"] else ""
+        if t0["installed"]:
+            marker = (
+                f" (installed: {t0['installed_version']}, update available)"
+                if t0["update_available"]
+                else f" (installed: {t0['installed_version']})"
+            )
+        else:
+            marker = ""
         q1_single_options = [
             {"id": t0["id"], "label": f"Install {t0['id']}{marker}", "installed": t0["installed"], "selected_by_default": False},
             {"id": "skip", "label": "Skip", "installed": False, "selected_by_default": False},
@@ -1074,7 +1265,7 @@ def cmd_rollback(tool_id: str, dest: Path, share_dir: Path) -> int:
         if not legacy_file.is_file():
             print(f"Error: legacy backup file missing: {legacy_file}", file=sys.stderr)
             return 1
-        atomic_copy_file(legacy_file, launcher, mode=0o755)
+        atomic_copy_file(legacy_file, launcher)
         rec["version"] = "legacy-backup"
         rec["mode"] = "legacy"
         rec["previous_version"] = next_prev
@@ -1222,10 +1413,11 @@ def execute_install(
                 print(f"Check {tid}: OK ({cres['summary']})")
             elif cres["status"] == "missing_token":
                 print(f"Check {tid}: token missing ({cres['summary']}).")
-                if cres.get("next_step"):
-                    print(f"Run in your own terminal: {cres['next_step']}")
+                next_step = cres.get("next_step")
+                if next_step:
+                    print(f"Run in your own terminal: {next_step}")
                 for step in cres.get("setup_steps", []):
-                    if step != cres.get("next_step"):
+                    if not (next_step and next_step in step):
                         print(f"  Setup: {step}")
             else:
                 print(f"Check {tid}: {cres['status']} ({cres['summary']})")
@@ -1246,7 +1438,7 @@ def cmd_update(
 
     installed_ids = set(state["tools"].keys())
     for t in tools:
-        if detect_legacy_binary(t, dest, state):
+        if detect_legacy_binary(t, dest, state) or _has_interrupted_legacy_backup(t, share_dir, state):
             installed_ids.add(t["id"])
 
     if tool_ids_filter:
@@ -1427,8 +1619,12 @@ def main(argv: list[str] | None = None) -> int:
         if not tools:
             print(f"No tools found in {repo_root / 'tools'}", file=sys.stderr)
             return 1
-        for t in tools:
-            validate_tool_source(repo_root, t)
+        try:
+            for t in tools:
+                validate_tool_source(repo_root, t)
+        except RuntimeError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
         check_python_syntax_in_memory(Path(__file__).resolve())
         print(f"OK: validated {len(tools)} tool(s) in {repo_root / 'tools'}")
         return 0
@@ -1440,7 +1636,14 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print("Available tools:")
             for t in plan["tools"]:
-                mark = f" [installed: {t['installed_version']}]" if t["installed"] else ""
+                if t["installed"]:
+                    mark = (
+                        f" [installed: {t['installed_version']}, update available]"
+                        if t["update_available"]
+                        else f" [installed: {t['installed_version']}]"
+                    )
+                else:
+                    mark = ""
                 print(f"  - {t['id']} ({t['version']}){mark}: {t['summary']}")
             print("Detected agents:")
             for a in plan["agents"]:
@@ -1486,7 +1689,9 @@ def main(argv: list[str] | None = None) -> int:
             return run_interactive_menu(repo_root, dest, share_dir, mode)
         state = load_installed_state(share_dir)
         tools = load_tools(repo_root)
-        has_installed = bool(state["tools"]) or any(detect_legacy_binary(t, dest, state) for t in tools)
+        has_installed = bool(state["tools"]) or any(
+            detect_legacy_binary(t, dest, state) or _has_interrupted_legacy_backup(t, share_dir, state) for t in tools
+        )
         if has_installed:
             return cmd_update(repo_root, None, dest, share_dir, args.mode)
         plan = build_plan(repo_root, dest, share_dir)

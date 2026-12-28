@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -85,10 +86,17 @@ def make_temp_repo_with_fake_tool(dest_repo: Path, *, fake_version: str = "1.0.0
 
     fake_tool_dir = dest_repo / "tools" / "fake-cli"
     fake_tool_dir.mkdir(parents=True, exist_ok=True)
+    fake_file_hashes: dict[str, str] = {}
+    for rel in ("bin/fake-cli", "src/fake_cli/__init__.py", "src/fake_cli/main.py", "skills/fake-skill/SKILL.md"):
+        fake_file_hashes[rel] = hashlib.sha256((dest_repo / rel).read_bytes()).hexdigest()
+    h = hashlib.sha256()
+    for rel in sorted(fake_file_hashes):
+        h.update(f"{rel}\0{fake_file_hashes[rel]}\n".encode("utf-8"))
     manifest = {
         "id": "fake-cli",
         "summary": "Fake test CLI for verifying manifest-driven selection.",
         "version": fake_version,
+        "files_sha256": h.hexdigest(),
         "bin": "bin/fake-cli",
         "entry_module": "fake_cli.main",
         "entry_func": "main",
@@ -197,6 +205,7 @@ class TestInstaller(unittest.TestCase):
         self.assertFalse((self.home / ".hermes" / "skills" / "fake-skill").exists())
         self.assertFalse((self.home / ".hermes" / "profiles" / "beta" / "skills" / "fake-skill").exists())
         self.assertFalse((self.home / ".codex" / "skills" / "fake-skill").exists())
+        self.assertFalse((self.home / ".agents" / "skills" / "fake-skill").exists())
 
         # Instructions file backed up and marked block added
         claude_md = (self.home / ".claude" / "CLAUDE.md").read_text(encoding="utf-8")
@@ -244,7 +253,7 @@ class TestInstaller(unittest.TestCase):
         self.assertEqual(st.returncode, 0, st.stdout + st.stderr)
         st_data = json.loads(st.stdout)
         self.assertEqual(st_data["tools"]["fake-cli"]["version"], "1.0.0")
-        self.assertEqual(st_data["tools"]["notion-cli"]["version"], "1.0.0")
+        self.assertEqual(st_data["tools"]["notion-cli"]["version"], "1.1.0")
 
         # Upgrade fake-cli to 2.0.0 via --update
         make_temp_repo_with_fake_tool(self.repo, fake_version="2.0.0")
@@ -562,6 +571,256 @@ class TestInstaller(unittest.TestCase):
         chk = self.run_install("--check")
         self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
         self.assertEqual(list(self.repo.rglob("__pycache__")), [])
+
+    def test_codex_uses_agents_skills_and_codex_agents_md(self):
+        plan = json.loads(self.run_install("--plan", "--json").stdout)
+        codex = next(a for a in plan["agents"] if a["id"] == "codex")
+        self.assertEqual(Path(codex["skills_dir"]), self.home / ".agents" / "skills")
+        self.assertEqual(Path(codex["instructions_file"]), self.home / ".codex" / "AGENTS.md")
+
+        res = self.run_install("--tools", "fake-cli", "--agents", "codex")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertTrue((self.home / ".agents" / "skills" / "fake-skill" / "SKILL.md").is_file())
+        self.assertFalse((self.home / ".codex" / "skills" / "fake-skill").exists())
+        codex_md = (self.home / ".codex" / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("<!-- agent-cli:begin fake-cli -->", codex_md)
+
+    def test_interrupted_first_upgrade_preserves_legacy_backup_and_rollback(self):
+        import importlib.util
+        from unittest import mock
+
+        bin_dir = self.home / ".local" / "bin"
+        bin_dir.mkdir(parents=True)
+        share_dir = self.home / ".local" / "share" / "agent-cli"
+        legacy = bin_dir / "notion-cli"
+        orig_bytes = b"#!/usr/bin/env python3\n# exact original legacy v0\nprint('legacy-exact-v0')\n"
+        legacy.write_bytes(orig_bytes)
+        legacy.chmod(0o755)
+
+        spec = importlib.util.spec_from_file_location("agent_cli_installer_under_test", self.repo / "installer" / "install.py")
+        inst = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(inst)
+
+        # Simulate stopping after the launcher is replaced but before installed.json is written.
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}, clear=False):
+            with mock.patch.object(inst, "save_installed_state", side_effect=RuntimeError("interrupted")):
+                with self.assertRaises(RuntimeError):
+                    inst.execute_install(
+                        self.repo,
+                        ["notion-cli"],
+                        [],
+                        bin_dir,
+                        share_dir,
+                        "copy",
+                        run_checks=False,
+                    )
+
+        # Launcher was replaced, installed.json was NOT written, and legacy backup holds original bytes.
+        self.assertNotEqual(legacy.read_bytes(), orig_bytes)
+        self.assertFalse((share_dir / "installed.json").exists())
+        legacy_backup = share_dir / "notion-cli" / "legacy-backup" / "notion-cli"
+        self.assertTrue(legacy_backup.is_file())
+        self.assertEqual(legacy_backup.read_bytes(), orig_bytes)
+
+        # Second run completes install and must NOT overwrite the existing legacy backup.
+        r2 = self.run_install("--tools", "notion-cli", "--agents", "none")
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertEqual(legacy_backup.read_bytes(), orig_bytes)
+
+        # Rollback restores the original legacy binary byte for byte.
+        rb = self.run_install("--rollback", "notion-cli")
+        self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
+        self.assertEqual(legacy.read_bytes(), orig_bytes)
+
+        # Existing legacy backup must never be overwritten even if state is wiped and launcher changes.
+        (share_dir / "installed.json").unlink()
+        legacy.write_bytes(b"#!/usr/bin/env python3\nprint('other-file')\n")
+        legacy.chmod(0o755)
+        r3 = self.run_install("--tools", "notion-cli", "--agents", "none")
+        self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+        self.assertEqual(legacy_backup.read_bytes(), orig_bytes)
+
+    def test_check_fails_when_tool_files_change_without_manifest_update(self):
+        notion_manifest = json.loads((REPO_ROOT / "tools" / "notion-cli" / "tool.json").read_text(encoding="utf-8"))
+        self.assertEqual(notion_manifest["version"], "1.1.0")
+        self.assertTrue(notion_manifest.get("files_sha256"), "tool.json must store files_sha256")
+
+        # Mutate a tool file without updating tool.json -> --check must fail.
+        main_py = self.repo / "src" / "fake_cli" / "main.py"
+        main_py.write_text(main_py.read_text(encoding="utf-8") + "\n# changed\n", encoding="utf-8")
+        chk = self.run_install("--check")
+        self.assertNotEqual(chk.returncode, 0, "Expected --check to fail after tool files changed")
+
+        # In a git repo with origin/main at 1.0.0, updating files_sha256 without bumping version must still fail.
+        git_repo = self.root / "git-repo"
+        git_repo.mkdir()
+        make_temp_repo_with_fake_tool(git_repo, fake_version="1.0.0")
+        git_env = {
+            "HOME": str(self.home),
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        subprocess.run(["git", "init", "-b", "main"], cwd=str(git_repo), env=git_env, check=True, capture_output=True)
+        subprocess.run(["git", "add", "."], cwd=str(git_repo), env=git_env, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "initial"], cwd=str(git_repo), env=git_env, check=True, capture_output=True)
+        subprocess.run(["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=str(git_repo), env=git_env, check=True, capture_output=True)
+        subprocess.run(["git", "checkout", "-b", "feat/change"], cwd=str(git_repo), env=git_env, check=True, capture_output=True)
+
+        # Modify fake-cli file and update files_sha256 WITHOUT bumping version -> must fail.
+        g_main = git_repo / "src" / "fake_cli" / "main.py"
+        g_main.write_text(g_main.read_text(encoding="utf-8") + "\n# new feature\n", encoding="utf-8")
+        mf_path = git_repo / "tools" / "fake-cli" / "tool.json"
+        mf = json.loads(mf_path.read_text(encoding="utf-8"))
+        fh = {
+            rel: hashlib.sha256((git_repo / rel).read_bytes()).hexdigest()
+            for rel in ("bin/fake-cli", "src/fake_cli/__init__.py", "src/fake_cli/main.py", "skills/fake-skill/SKILL.md")
+        }
+        dh = hashlib.sha256()
+        for rel in sorted(fh):
+            dh.update(f"{rel}\0{fh[rel]}\n".encode("utf-8"))
+        mf["files_sha256"] = dh.hexdigest()
+        mf_path.write_text(json.dumps(mf, indent=2) + "\n", encoding="utf-8")
+
+        chk_same_ver = self.run_install("--check", repo=git_repo)
+        self.assertNotEqual(chk_same_ver.returncode, 0, "Expected --check to fail when version did not bump since origin/main")
+
+        # Bump version to 1.0.1 -> --check must pass.
+        mf["version"] = "1.0.1"
+        mf_path.write_text(json.dumps(mf, indent=2) + "\n", encoding="utf-8")
+        chk_bumped = self.run_install("--check", repo=git_repo)
+        self.assertEqual(chk_bumped.returncode, 0, chk_bumped.stdout + chk_bumped.stderr)
+
+    def test_plan_shows_update_when_installed_files_differ_from_repo(self):
+        r1 = self.run_install("--tools", "fake-cli", "--agents", "none")
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+
+        plan1 = json.loads(self.run_install("--plan", "--json").stdout)
+        f1 = next(t for t in plan1["tools"] if t["id"] == "fake-cli")
+        self.assertTrue(f1["installed"])
+        self.assertFalse(f1["update_available"])
+
+        # Change repo file WITHOUT bumping version -> --plan must report an update.
+        main_py = self.repo / "src" / "fake_cli" / "main.py"
+        main_py.write_text(main_py.read_text(encoding="utf-8") + "\n# drift\n", encoding="utf-8")
+
+        plan2 = json.loads(self.run_install("--plan", "--json").stdout)
+        f2 = next(t for t in plan2["tools"] if t["id"] == "fake-cli")
+        self.assertTrue(f2["update_available"], "Expected --plan --json to flag update_available when files differ")
+
+        plan2_txt = self.run_install("--plan").stdout
+        self.assertIn("update", plan2_txt.lower())
+
+        # Updating reconciles installed files so update_available returns to False.
+        up = self.run_install("--update")
+        self.assertEqual(up.returncode, 0, up.stdout + up.stderr)
+        plan3 = json.loads(self.run_install("--plan", "--json").stdout)
+        f3 = next(t for t in plan3["tools"] if t["id"] == "fake-cli")
+        self.assertFalse(f3["update_available"])
+
+    def _installed_state(self) -> dict:
+        path = self.home / ".local" / "share" / "agent-cli" / "installed.json"
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def _fake_update_available(self) -> bool:
+        plan = json.loads(self.run_install("--plan", "--json").stdout)
+        return next(t for t in plan["tools"] if t["id"] == "fake-cli")["update_available"]
+
+    def test_skill_change_fails_check_and_shows_update(self):
+        self.assertEqual(self.run_install("--tools", "fake-cli", "--agents", "claude").returncode, 0)
+        self.assertFalse(self._fake_update_available())
+
+        repo_skill = self.repo / "skills" / "fake-skill" / "SKILL.md"
+        repo_skill.write_text(repo_skill.read_text(encoding="utf-8") + "\nNew rule.\n", encoding="utf-8")
+        chk = self.run_install("--check")
+        self.assertNotEqual(chk.returncode, 0, "--check must fail when a bundled skill changed")
+        self.assertIn("fake-cli", chk.stderr)
+        self.assertTrue(self._fake_update_available(), "--plan must show an update when a bundled skill changed")
+
+        self.assertEqual(self.run_install("--update").returncode, 0)
+        self.assertFalse(self._fake_update_available())
+
+        # A skill that the user edited is never updated, so it must not show an update for ever.
+        mine = self.home / ".claude" / "skills" / "fake-skill" / "SKILL.md"
+        mine.write_text("# My edit\n", encoding="utf-8")
+        repo_skill.write_text(repo_skill.read_text(encoding="utf-8") + "\nAnother rule.\n", encoding="utf-8")
+        self.assertFalse(self._fake_update_available())
+
+    def _wire_codex_with_old_folder(self) -> Path:
+        agents = self.repo / "installer" / "agents.json"
+        current = agents.read_text(encoding="utf-8")
+        agents.write_text(current.replace("~/.agents/skills", "~/.codex/skills"), encoding="utf-8")
+        self.assertEqual(self.run_install("--tools", "fake-cli", "--agents", "codex").returncode, 0)
+        agents.write_text(current, encoding="utf-8")
+        old = self.home / ".codex" / "skills" / "fake-skill"
+        self.assertTrue((old / "SKILL.md").is_file())
+        return old
+
+    def test_moved_skills_folder_leaves_no_old_copy(self):
+        old = self._wire_codex_with_old_folder()
+        self.assertEqual(self.run_install("--update").returncode, 0)
+        new = self.home / ".agents" / "skills" / "fake-skill"
+        self.assertTrue((new / "SKILL.md").is_file())
+        self.assertFalse(old.exists(), "The unchanged copy in the old folder must go")
+        self.assertEqual(self.run_install("--remove", "fake-cli").returncode, 0)
+        self.assertFalse(new.exists())
+
+    def test_moved_skills_folder_keeps_an_edited_or_external_skill(self):
+        old = self._wire_codex_with_old_folder()
+        (old / "SKILL.md").write_text("# My edit\n", encoding="utf-8")
+        new = self.home / ".agents" / "skills" / "fake-skill"
+        new.mkdir(parents=True)
+        # Same text as the recorded copy, but this installer did not put it here.
+        shutil.copy2(self.repo / "skills" / "fake-skill" / "SKILL.md", new / "SKILL.md")
+        up = self.run_install("--update")
+        self.assertEqual(up.returncode, 0, up.stdout + up.stderr)
+        self.assertEqual((old / "SKILL.md").read_text(encoding="utf-8"), "# My edit\n")
+        self.assertIn("Kept", up.stdout)
+        self.assertIn("not managed by agent-cli", up.stdout)
+        self.assertEqual(self.run_install("--remove", "fake-cli").returncode, 0)
+        self.assertTrue((new / "SKILL.md").is_file(), "An external skill must survive --remove")
+
+    def test_skills_dir_copy_is_adopted_by_an_agent_with_the_same_folder(self):
+        shared = self.home / ".agents" / "skills"
+        self.assertEqual(
+            self.run_install("--tools", "fake-cli", "--agents", "none", "--skills-dir", str(shared)).returncode, 0
+        )
+        res = self.run_install("--tools", "fake-cli", "--agents", "codex")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn("Skipped skill", res.stdout)
+        agents = self._installed_state()["agents"]
+        self.assertIn("fake-skill", agents["codex"]["skills"])
+        self.assertEqual([a for a in agents if a.startswith("skills-dir:")], [])
+
+    def test_second_legacy_file_gets_its_own_backup(self):
+        launcher = self.home / ".local" / "bin" / "fake-cli"
+        launcher.parent.mkdir(parents=True)
+        first, second = b"#!/bin/sh\necho first\n", b"#!/bin/sh\necho second\n"
+        launcher.write_bytes(first)
+        launcher.chmod(0o755)
+        self.assertEqual(self.run_install("--tools", "fake-cli", "--agents", "none").returncode, 0)
+        share = self.home / ".local" / "share" / "agent-cli"
+        (share / "installed.json").unlink()
+        launcher.write_bytes(second)
+        self.assertEqual(self.run_install("--tools", "fake-cli", "--agents", "none").returncode, 0)
+        self.assertEqual((share / "fake-cli" / "legacy-backup" / "fake-cli").read_bytes(), first)
+        # Install again: the record must keep the newest original.
+        self.assertEqual(self.run_install("--tools", "fake-cli", "--agents", "none").returncode, 0)
+        self.assertEqual(self.run_install("--rollback", "fake-cli").returncode, 0)
+        self.assertEqual(launcher.read_bytes(), second)
+
+    def test_bundled_skill_has_no_link_that_breaks_after_install(self):
+        import re
+
+        for md in (REPO_ROOT / "skills").rglob("*.md"):
+            skill_root = REPO_ROOT / "skills" / md.relative_to(REPO_ROOT / "skills").parts[0]
+            for target in re.findall(r"\]\(([^)]+)\)", md.read_text(encoding="utf-8")):
+                if "://" in target or target.startswith("#"):
+                    continue
+                full = (md.parent / target.split("#")[0]).resolve()
+                self.assertTrue(full.exists() and skill_root in full.parents, f"{md}: {target} leaves the skill folder")
 
 
 if __name__ == "__main__":
