@@ -4,7 +4,7 @@
 
 Give that sentence to your coding agent to run the guided install.
 
-Personal collection of zero-MCP, dependency-light CLI tools built for AI coding agents (`claude`, `agy`, `hermes`, `codex`) and software-factory supervisors (`Comb`).
+Zero-MCP, dependency-light CLI tools built for AI coding agents (`claude`, `agy`, `hermes`, `codex`) and automated agent workflows.
 
 ## Design Principles
 
@@ -17,7 +17,7 @@ Personal collection of zero-MCP, dependency-light CLI tools built for AI coding 
 
 | CLI | Launcher / Package | Purpose | Docs |
 | :--- | :--- | :--- | :--- |
-| `notion-cli` | `bin/notion-cli` (`src/notion_cli/`) | Unified Notion API client for wikis, tasks, sprints, surgical block edits, and read-back-verified status/comment transitions | [docs/notion-cli.md](docs/notion-cli.md) |
+| `notion-cli` | `bin/notion-cli` (`src/notion_cli/`) | Unified Notion API client for wikis, tasks, sprints, surgical block edits, and read-back-verified status/comment transitions | [docs/setup.md](docs/setup.md), [docs/notion-cli.md](docs/notion-cli.md) |
 
 ## Quick Install
 
@@ -58,10 +58,10 @@ Agent paths live in one data file ([installer/agents.json](installer/agents.json
 - `claude`: `~/.claude/skills`, `~/.claude/CLAUDE.md`
 - `agy`: `~/.gemini/config/skills`, `~/.gemini/config/rules/agent-cli.md`
 - `hermes` and `hermes:<profile>`: `~/.hermes/skills` / `~/.hermes/SOUL.md` (and per profile under `~/.hermes/profiles/<name>/`)
-- `codex`: `~/.codex/skills`, `~/.codex/AGENTS.md`
+- `codex`: `~/.agents/skills`, `~/.codex/AGENTS.md`
 - `custom:<dir>`: `<dir>/skills`, `<dir>/AGENTS.md`
 
-Ensure `~/.local/bin` is on your `PATH`, then configure your Notion integration token in your own terminal and verify connectivity:
+Ensure `~/.local/bin` is on your `PATH`, then follow [docs/setup.md](docs/setup.md) to create a Notion integration, connect your top page, store your token in your own terminal, and verify connectivity:
 
 ```bash
 # macOS Keychain:
@@ -97,7 +97,7 @@ notion-cli wiki check
 printf '## 2026-12-28 — Initial setup\n- Verified CLI workflow.\n' > entry.md
 notion-cli wiki log "Atlas" --file entry.md
 
-# 5. Audit budgets and run deterministic maintenance:
+# 5. Audit budgets and preview or run deterministic maintenance:
 notion-cli wiki health --all
 notion-cli wiki tidy --all --dry-run
 notion-cli wiki tidy --all
@@ -105,18 +105,28 @@ notion-cli wiki tidy --all
 notion-cli wiki tidy --failed
 ```
 
+> **Note:** `notion-cli wiki tidy` **modifies live Notion pages**. It performs up to 6 deterministic repairs:
+> 1. Archives oldest Log entries when the Log exceeds 30,000 characters down to 20,000 characters or less (always keeping at least the newest 5 entries).
+> 2. Moves misplaced dated Log entries into chronological order.
+> 3. Adds missing Index lines for content pages using their first sentence.
+> 4. Moves excess session lines (beyond 10) from the Index `Sessions` section to `Session archive`.
+> 5. Consolidates multiple archive links onto one `Archive` page with a single Index link.
+> 6. Writes `last_tidy` in the wiki's `Local conventions` block (adding the block if absent).
+>
+> Preview planned changes without editing Notion by running `notion-cli wiki tidy --all --dry-run` (or `notion-cli wiki tidy "<Name>" --dry-run`). To turn off automatic maintenance for a wiki, set `maintenance: off` in its `## Local conventions` code block (on the wiki's `Schema` page, or landing page if it has no `Schema` page).
+
 Optional config keys in `~/.config/notion-cli/wiki.json`:
 - `registry`: registry Index page ID (overridden by `NOTION_WIKI_REGISTRY`)
 - `extra`: private wikis kept outside the shared registry (`[{"name", "index", "log", "schema"}]`)
 - `approvers`: list of Notion user IDs (`notion-cli users`) permitted to approve level 3 proposals on the `Maintenance` page
 
-See [docs/notion-cli.md](docs/notion-cli.md) for the full command reference and `skills/wiki/SKILL.md` for the portable agent skill.
+See [docs/setup.md](docs/setup.md) for first-time Notion setup, [docs/notion-cli.md](docs/notion-cli.md) for the full command reference, and `skills/wiki/SKILL.md` for the portable agent skill.
 
 ## Testing & Adding New Tools
 
 Every new tool added to this repository follows four conventions (and needs no installer change):
 
-1. Manifest in `tools/<service>-cli/tool.json` (`id`, `summary`, `version`, `bin`, `files`, `skills`, `docs`, `required_python`, `setup_steps`, `check_command`).
+1. Manifest in `tools/<service>-cli/tool.json` (`id`, `summary`, `version`, `files_sha256`, `bin`, `files`, `skills`, `docs`, `required_python`, `setup_steps`, `check_command`). Bump `version` and update `files_sha256` whenever a tool's files change.
 2. Executable launcher in `bin/<service>-cli` (`chmod 755`, `--help` and `--json` support, `auth-check` subcommand that never prints secrets) and package code under `src/<service>_cli/`.
 3. Usage reference in `docs/<service>-cli.md`.
 4. Offline `$0` unit tests in `tests/test_<service>_cli.py`.

@@ -19,22 +19,22 @@ nc = load_notion_cli()
 
 class TestNotionCli(unittest.TestCase):
     def test_normalize_id_and_hex32(self):
-        url = "https://www.notion.so/Comb-plan-v1-6-4372984b7b1d8152967ed234c7e20fcc?pvs=4"
-        uuid = "4372984b-7b1d-8152-967e-d234c7e20fcc"
-        self.assertEqual(nc.hex32(url), "4372984b7b1d8152967ed234c7e20fcc")
-        self.assertEqual(nc.hex32(uuid), "4372984b7b1d8152967ed234c7e20fcc")
+        url = "https://www.notion.so/Project-Roadmap-v1-a1b2c3d4e5f64789a0b1c2d3e4f56789?pvs=4"
+        uuid = "a1b2c3d4-e5f6-4789-a0b1-c2d3e4f56789"
+        self.assertEqual(nc.hex32(url), "a1b2c3d4e5f64789a0b1c2d3e4f56789")
+        self.assertEqual(nc.hex32(uuid), "a1b2c3d4e5f64789a0b1c2d3e4f56789")
 
     def test_md_to_rich_text_links_and_mentions(self):
         spans = nc.md_to_rich_text(
-            "See [Index](notion://4332984b-7b1d-8125-8031-eac909d9fc5a), "
-            "ping [@Leo](notion://user/11111111-2222-3333-4444-555555555555), "
+            "See [Index](notion://12345678-90ab-cdef-1234-567890abcdef), "
+            "ping [@Alex](notion://user/11111111-2222-3333-4444-555555555555), "
             "and check `code` + **bold** + [GitHub](https://github.com)."
         )
         types = [s["type"] for s in spans]
         self.assertIn("mention", types)
         mentions = [s["mention"] for s in spans if s["type"] == "mention"]
         self.assertEqual(mentions[0]["type"], "page")
-        self.assertEqual(mentions[0]["page"]["id"], "4332984b7b1d81258031eac909d9fc5a")
+        self.assertEqual(mentions[0]["page"]["id"], "1234567890abcdef1234567890abcdef")
         self.assertEqual(mentions[1]["type"], "user")
         self.assertEqual(mentions[1]["user"]["id"], "11111111222233334444555555555555")
 

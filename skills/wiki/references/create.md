@@ -4,6 +4,8 @@ Load this file for first-time setup or creating a new wiki or wiki page.
 
 ## First-time setup
 
+For full step-by-step instructions (creating a Notion integration, required capabilities, connecting a top page, storing the token on macOS/Linux, and troubleshooting `404`/`401`/no-registry errors), see [docs/setup.md](../../../docs/setup.md).
+
 1. Store a Notion integration token in one of the supported locations (resolved in this order):
    - Environment variable `NOTION_TOKEN` (or `NOTION_API_TOKEN`)
    - File path in `SA_DISPATCH_NOTION_ENV`

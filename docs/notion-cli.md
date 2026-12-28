@@ -2,6 +2,8 @@
 
 `bin/notion-cli` (backed by the `src/notion_cli/` package) is a zero-dependency Python 3.9+ CLI for Notion pages, databases, blocks, properties, and verified comments.
 
+For step-by-step Notion integration, token, and wiki registry setup, see [docs/setup.md](setup.md).
+
 ## Credential Resolution Order
 
 `notion-cli` resolves the Notion integration secret in-process without printing it:
@@ -25,8 +27,8 @@ notion-cli auth-check
 
 ```bash
 notion-cli auth-check [--json]
-notion-cli users [--query "Leo"] [--json]
-notion-cli search "Comb plan" [--type page|database] [--limit 20] [--json]
+notion-cli users [--query "Alex"] [--json]
+notion-cli search "Project roadmap" [--type page|database] [--limit 20] [--json]
 notion-cli schema <db_id_or_url> [--json]
 ```
 
@@ -80,7 +82,7 @@ All status, property, and comment writes perform mandatory read-back verificatio
 ```bash
 # Update Status + post a verified @mention comment in one atomic command
 notion-cli set-status <task_page_id> "On hold" \
-  --mention "Leo" \
+  --mention "Alex" \
   --comment-file reason.md \
   --json
 
