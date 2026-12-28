@@ -4,9 +4,9 @@ Load this file for first-time setup or creating a new wiki or wiki page.
 
 ## First-time setup
 
-For full step-by-step instructions (creating a Notion integration, required capabilities, connecting a top page, storing the token on macOS/Linux, and troubleshooting `404`/`401`/no-registry errors), see [docs/setup.md](../../../docs/setup.md).
+For full step-by-step instructions (creating a Notion connection, required capabilities, connecting a top page, storing the token on macOS/Linux, and troubleshooting `404`/`401`/no-registry errors), see the [setup guide](https://github.com/leobragaz/agent-cli/blob/main/docs/setup.md).
 
-1. Store a Notion integration token in one of the supported locations (resolved in this order):
+1. Store a Notion API token in one of the supported locations (resolved in this order):
    - Environment variable `NOTION_TOKEN` (or `NOTION_API_TOKEN`)
    - File path in `SA_DISPATCH_NOTION_ENV`
    - macOS Keychain generic password (`service="NOTION_TOKEN"`)

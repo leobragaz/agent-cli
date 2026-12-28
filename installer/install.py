@@ -86,10 +86,13 @@ def hash_directory(root: Path) -> dict[str, str]:
     return out
 
 
-def hash_tool_files(repo_root: Path, tool: dict[str, Any]) -> dict[str, str]:
-    """Return {relative_posix_path: sha256} for all files declared in tool['files']."""
+def hash_tool_files(repo_root: Path, tool: dict[str, Any], *, with_skills: bool = False) -> dict[str, str]:
+    """Return {relative_posix_path: sha256} for tool['files'], and for its bundled skills if asked."""
     out: dict[str, str] = {}
-    for rel in tool["files"]:
+    rels = list(tool["files"])
+    if with_skills:
+        rels += [sk["path"] for sk in tool.get("skills", [])]
+    for rel in rels:
         target = repo_root / rel
         rel_posix = Path(rel).as_posix()
         if target.is_file() and not target.is_symlink():
@@ -427,7 +430,7 @@ def validate_tool_source(repo_root: Path, tool: dict[str, Any]) -> None:
     if help_res.returncode != 0:
         raise RuntimeError(f"Help check failed for {bin_path}: {help_res.stderr.strip()}")
 
-    actual_hash = compute_files_hash(hash_tool_files(repo_root, tool))
+    actual_hash = compute_files_hash(hash_tool_files(repo_root, tool, with_skills=True))
     recorded_hash = str(tool.get("files_sha256") or "").strip()
     if recorded_hash != actual_hash:
         raise RuntimeError(
@@ -541,19 +544,19 @@ def _resolve_legacy_backup(
     previous_version = _has_restorable_version(tool_share, prev_rec, version)
     legacy_backup_file = prev_rec.get("legacy_backup_file") if prev_rec else None
 
-    if legacy_dst.is_file():
-        # Never overwrite an existing legacy backup (protects against interrupted first upgrade).
-        legacy_backup_file = str(legacy_dst)
-        if prev_rec is None:
-            previous_version = "legacy-backup"
+    if prev_rec is not None:
         return previous_version, legacy_backup_file
 
-    if prev_rec is None and detect_legacy_binary(tool, dest, state):
-        legacy_dst.parent.mkdir(parents=True, exist_ok=True)
-        atomic_copy_file(launcher, legacy_dst)
-        previous_version = "legacy-backup"
-        legacy_backup_file = str(legacy_dst)
-
+    if detect_legacy_binary(tool, dest, state):
+        # Never overwrite an existing legacy backup: a different original gets its own file.
+        digest = sha256_file(launcher)
+        if legacy_dst.is_file() and sha256_file(legacy_dst) != digest:
+            legacy_dst = legacy_dst.with_name(f"{tid}.{digest[:12]}")
+        if not legacy_dst.is_file():
+            atomic_copy_file(launcher, legacy_dst)
+    if legacy_dst.is_file():
+        # Also covers a first upgrade that stopped after it replaced the launcher.
+        return "legacy-backup", str(legacy_dst)
     return previous_version, legacy_backup_file
 
 
@@ -863,6 +866,42 @@ def copy_skill_safely(
     }
 
 
+def _same_path(a: str | Path, b: str | Path) -> bool:
+    return os.path.realpath(a) == os.path.realpath(b)
+
+
+def claim_skill_record(
+    state: dict[str, Any], agent_id: str, skill_name: str, tool_id: str, dest_dir: Path
+) -> str | None:
+    """Make this agent's record match dest_dir. Return a message if an old copy was handled.
+
+    - The agent's folder moved: remove the old copy if it is unchanged, or keep it if it was edited.
+    - Another agent-cli record owns dest_dir: move that record here, so that updates continue.
+    """
+    skills_rec = state["agents"][agent_id].setdefault("skills", {})
+    rec = skills_rec.get(skill_name)
+    message = None
+    if rec and rec.get("tool") == tool_id and not _same_path(rec["path"], dest_dir):
+        del skills_rec[skill_name]
+        old = Path(rec["path"])
+        if old.is_dir() and not old.is_symlink() and hash_directory(old) == rec.get("files", {}):
+            shutil.rmtree(old)
+            message = f"Removed old copy of skill {skill_name} ({old})"
+        elif old.exists() or old.is_symlink():
+            message = f"Kept modified skill '{skill_name}' in the old folder ({old}); not deleted."
+    if skill_name not in skills_rec:
+        for other_id, other in list(state["agents"].items()):
+            other_rec = other.get("skills", {}).get(skill_name)
+            if other_id == agent_id or not other_rec or other_rec.get("tool") != tool_id:
+                continue
+            if _same_path(other_rec["path"], dest_dir):
+                skills_rec[skill_name] = other["skills"].pop(skill_name)
+                if not other.get("skills") and not other.get("blocks"):
+                    del state["agents"][other_id]
+                break
+    return message
+
+
 def wire_tool_for_agent(
     repo_root: Path,
     share_dir: Path,
@@ -891,6 +930,9 @@ def wire_tool_for_agent(
     for sk in tool.get("skills", []):
         sk_name = sk["name"]
         sk_src = repo_root / sk["path"]
+        moved = claim_skill_record(state, aid, sk_name, tid, skills_dir / sk_name)
+        if moved:
+            print(moved)
         res = copy_skill_safely(sk_src, skills_dir / sk_name, sk_name, tid, aid, agent_state)
         skill_results.append(res)
 
@@ -920,6 +962,7 @@ def copy_skills_to_dir(repo_root: Path, tool: dict[str, Any], skills_dir: Path, 
     for sk in tool.get("skills", []):
         sk_name = sk["name"]
         sk_src = repo_root / sk["path"]
+        claim_skill_record(state, aid, sk_name, tool["id"], sk_root / sk_name)
         results.append(copy_skill_safely(sk_src, sk_root / sk_name, sk_name, tool["id"], aid, agent_state))
     return results
 
@@ -955,6 +998,19 @@ def run_tool_check(tool: dict[str, Any], launcher: Path) -> dict[str, Any]:
     }
 
 
+def skills_need_update(repo_root: Path, tool: dict[str, Any], state: dict[str, Any]) -> bool:
+    """True if a managed skill copy that the user did not edit differs from the repo."""
+    for sk in tool.get("skills", []):
+        repo_hashes = hash_directory(repo_root / sk["path"])
+        for arec in state["agents"].values():
+            rec = arec.get("skills", {}).get(sk["name"])
+            if not rec or rec.get("tool") != tool["id"] or rec.get("files", {}) == repo_hashes:
+                continue
+            if hash_directory(Path(rec["path"])) == rec.get("files", {}):
+                return True
+    return False
+
+
 def build_plan(repo_root: Path, dest: Path, share_dir: Path) -> dict[str, Any]:
     tools = load_tools(repo_root)
     detected_agents, _known, custom_spec = discover_agents(repo_root)
@@ -984,6 +1040,7 @@ def build_plan(repo_root: Path, dest: Path, share_dir: Path) -> dict[str, Any]:
                 files_differ = True
         elif legacy:
             files_differ = True
+        files_differ = files_differ or skills_need_update(repo_root, t, state)
         update_avail = installed and (inst_ver != t["version"] or files_differ)
         tools_out.append(
             {
@@ -1562,8 +1619,12 @@ def main(argv: list[str] | None = None) -> int:
         if not tools:
             print(f"No tools found in {repo_root / 'tools'}", file=sys.stderr)
             return 1
-        for t in tools:
-            validate_tool_source(repo_root, t)
+        try:
+            for t in tools:
+                validate_tool_source(repo_root, t)
+        except RuntimeError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
         check_python_syntax_in_memory(Path(__file__).resolve())
         print(f"OK: validated {len(tools)} tool(s) in {repo_root / 'tools'}")
         return 0

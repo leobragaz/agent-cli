@@ -2,11 +2,11 @@
 
 `bin/notion-cli` (backed by the `src/notion_cli/` package) is a zero-dependency Python 3.9+ CLI for Notion pages, databases, blocks, properties, and verified comments.
 
-For step-by-step Notion integration, token, and wiki registry setup, see [docs/setup.md](setup.md).
+For step-by-step Notion connection, token, and wiki registry setup, see [docs/setup.md](setup.md).
 
 ## Credential Resolution Order
 
-`notion-cli` resolves the Notion integration secret in-process without printing it:
+`notion-cli` resolves the Notion API token in-process without printing it:
 
 1. Process environment variables: `NOTION_TOKEN`, `NOTION_API_TOKEN`, `NOTION_READONLY_TOKEN`
 2. File pointed to by `SA_DISPATCH_NOTION_ENV`
@@ -18,7 +18,7 @@ For step-by-step Notion integration, token, and wiki registry setup, see [docs/s
 ```bash
 security add-generic-password -U -a "$USER" -s "NOTION_TOKEN" -w
 notion-cli auth-check
-# -> OK | source=keychain:NOTION_TOKEN | bot=<integration-name> (<bot-uuid>)
+# -> OK | source=keychain:NOTION_TOKEN | bot=<connection-name> (<bot-uuid>)
 ```
 
 ## Subcommands

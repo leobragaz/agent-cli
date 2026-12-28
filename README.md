@@ -61,7 +61,7 @@ Agent paths live in one data file ([installer/agents.json](installer/agents.json
 - `codex`: `~/.agents/skills`, `~/.codex/AGENTS.md`
 - `custom:<dir>`: `<dir>/skills`, `<dir>/AGENTS.md`
 
-Ensure `~/.local/bin` is on your `PATH`, then follow [docs/setup.md](docs/setup.md) to create a Notion integration, connect your top page, store your token in your own terminal, and verify connectivity:
+Ensure `~/.local/bin` is on your `PATH`, then follow [docs/setup.md](docs/setup.md) to create a Notion connection, connect your top page, store your token in your own terminal, and verify connectivity:
 
 ```bash
 # macOS Keychain:
@@ -126,7 +126,7 @@ See [docs/setup.md](docs/setup.md) for first-time Notion setup, [docs/notion-cli
 
 Every new tool added to this repository follows four conventions (and needs no installer change):
 
-1. Manifest in `tools/<service>-cli/tool.json` (`id`, `summary`, `version`, `files_sha256`, `bin`, `files`, `skills`, `docs`, `required_python`, `setup_steps`, `check_command`). Bump `version` and update `files_sha256` whenever a tool's files change.
+1. Manifest in `tools/<service>-cli/tool.json` (`id`, `summary`, `version`, `files_sha256`, `bin`, `files`, `skills`, `docs`, `required_python`, `setup_steps`, `check_command`). When a file in `files` or `skills` changes, raise `version` and update `files_sha256`. `./install.sh --check` fails until you do, and prints the new hash.
 2. Executable launcher in `bin/<service>-cli` (`chmod 755`, `--help` and `--json` support, `auth-check` subcommand that never prints secrets) and package code under `src/<service>_cli/`.
 3. Usage reference in `docs/<service>-cli.md`.
 4. Offline `$0` unit tests in `tests/test_<service>_cli.py`.
